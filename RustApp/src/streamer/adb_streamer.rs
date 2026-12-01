@@ -37,13 +37,17 @@ pub(crate) const ANDROID_APP_PACKAGES: [&str; 2] = [
     "io.github.teamclouday.AndroidMic",
     "io.github.teamclouday.AndroidMic.debug",
 ];
-/// Extra read by MainActivity to start the stream without a phone-side tap.
+/// Extra read by the phone app to start the stream without a phone-side tap.
 const AUTO_CONNECT_EXTRA: &str = "io.github.teamclouday.androidMic.extra.AUTO_CONNECT";
 /// Extra carrying the PC's LAN address, so the phone can fall back to Wi-Fi
 /// after an unplug without the user typing an IP.
 const PC_IP_EXTRA: &str = "io.github.teamclouday.androidMic.extra.PC_IP";
 /// Extra carrying the PC's listening port.
 const PC_PORT_EXTRA: &str = "io.github.teamclouday.androidMic.extra.PC_PORT";
+/// Activity that forwards the auto-connect extras to the foreground service
+/// and finishes in `onCreate` (`Theme.NoDisplay`). It never puts a window over
+/// the user, unlike the old `MainActivity` target (issue #51).
+const AUTO_CONNECT_ACTIVITY: &str = "io.github.teamclouday.androidMic.ui.AutoConnectActivity";
 
 /// What an `adb devices` line actually is. Only `Wired` may drive the loopback
 /// tunnel of the automatic transport: a wireless-debugging serial is already a
@@ -328,13 +332,25 @@ async fn running_package(device_id: &str) -> Option<&'static str> {
     None
 }
 
-/// Ask the phone app to come to the foreground and auto-connect. This is
-/// what removes the phone-side Connect tap when the app is not already open.
-/// The PC's LAN address and port ride along so an `Auto` phone can fall back to
-/// Wi-Fi without the user typing them. The running package goes first, the
-/// release build before the debug one otherwise; a missing package or a MIUI
-/// background-launch block only produces a warning.
-pub(crate) async fn launch_android_app(
+/// Whether `am start` printed an error even though the command exited zero.
+/// A missing component (`Error type 3 ... does not exist`) means the package
+/// predates the silent entry; a background-activity block shows up as
+/// "not started". Both mean this package did not wake anything.
+pub(crate) fn am_start_failed(output: &str) -> bool {
+    output.contains("Error") || output.contains("does not exist") || output.contains("not started")
+}
+
+/// Ask the phone app to connect over the tunnel without showing a window.
+///
+/// This is what removes the phone-side Connect tap when the app is not already
+/// open. The PC's LAN address and port ride along so an `Auto` phone can fall
+/// back to Wi-Fi without the user typing them. The running package goes first;
+/// a package that predates the silent entry answers `am start` with
+/// "Activity class ... does not exist", so the next build is tried. `dumpsys`
+/// is not used for this: MIUI/Flyme package dumps only list activities that
+/// have an intent filter, which made the installed debug build look outdated.
+/// A missing package or a MIUI background-launch block only produces a warning.
+pub(crate) async fn wake_android_app(
     device_id: &str,
     fallback_ip: Option<IpAddr>,
     port: u16,
@@ -358,10 +374,7 @@ pub(crate) async fn launch_android_app(
             .arg("am")
             .arg("start")
             .arg("-n")
-            .arg(format!(
-                "{}/io.github.teamclouday.androidMic.ui.MainActivity",
-                package
-            ))
+            .arg(format!("{}/{}", package, AUTO_CONNECT_ACTIVITY))
             .arg("--ez")
             .arg(AUTO_CONNECT_EXTRA)
             .arg("true")
@@ -374,12 +387,19 @@ pub(crate) async fn launch_android_app(
         }
 
         match exec_cmd(cmd).await {
-            Ok(_) => {
-                info!("launched AndroidMic ({package}) on {device_id}");
+            Ok(output) if !am_start_failed(&output) => {
+                info!("woke AndroidMic ({package}) on {device_id} without a window");
                 return Ok(());
             }
+            Ok(output) => {
+                warn!("can't wake AndroidMic ({package}) on {device_id}: {output}");
+                last_error = Some(ConnectError::AdbStatusCommand {
+                    code: None,
+                    stderr: output,
+                });
+            }
             Err(e) => {
-                warn!("can't launch AndroidMic ({package}) on {device_id}: {e}");
+                warn!("can't wake AndroidMic ({package}) on {device_id}: {e}");
                 last_error = Some(e);
             }
         }
@@ -413,8 +433,8 @@ fn spawn_device_watch(port: u16, initially_present: bool) -> JoinHandle<()> {
                     Ok(()) => {
                         present = true;
                         for device_id in &devices {
-                            if let Err(e) = launch_android_app(device_id, None, port).await {
-                                warn!("can't auto-start AndroidMic on {device_id}: {e}");
+                            if let Err(e) = wake_android_app(device_id, None, port).await {
+                                warn!("can't wake AndroidMic on {device_id}: {e}");
                             }
                         }
                     }
@@ -450,8 +470,8 @@ pub async fn new(
     if present {
         recreate_reverse_proxies(&devices, port).await?;
         for device_id in &devices {
-            if let Err(e) = launch_android_app(device_id, None, port).await {
-                warn!("can't auto-start AndroidMic on {device_id}: {e}");
+            if let Err(e) = wake_android_app(device_id, None, port).await {
+                warn!("can't wake AndroidMic on {device_id}: {e}");
             }
         }
     } else {
@@ -632,5 +652,23 @@ emulator-5554          device product:sdk_gphone64_x86_64 model:sdk_gphone64_x86
         assert!(!reverse_list_has_port("UsbFfs tcp:54346 tcp:54346", 54345));
         // A one-sided mapping is not a usable tunnel.
         assert!(!reverse_list_has_port("UsbFfs tcp:54345 tcp:1", 54345));
+    }
+
+    #[test]
+    fn am_start_errors_are_detected_even_when_adb_exits_zero() {
+        let ok =
+            "Starting: Intent { cmp=io.github.teamclouday.AndroidMic/.ui.AutoConnectActivity }\n";
+        assert!(!am_start_failed(ok));
+
+        // Captured on a MI9 (Android 15) targeting the silent entry in a build
+        // that does not have it yet.
+        let missing = "Starting: Intent { cmp=io.github.teamclouday.AndroidMic.debug/io.github.teamclouday.androidMic.ui.NoSuchActivity }\n\
+Error type 3\n\
+Error: Activity class {io.github.teamclouday.AndroidMic.debug/io.github.teamclouday.androidMic.ui.NoSuchActivity} does not exist.\n";
+        assert!(am_start_failed(missing));
+
+        let blocked =
+            "Warning: Activity not started, its current task has been brought to the front\n";
+        assert!(am_start_failed(blocked));
     }
 }

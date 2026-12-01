@@ -1,9 +1,11 @@
 package io.github.teamclouday.androidMic.domain.service
 
+import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
@@ -14,18 +16,25 @@ import android.os.Message
 import android.os.Messenger
 import android.os.Process
 import android.util.Log
+import androidx.core.content.ContextCompat
+import io.github.teamclouday.androidMic.AndroidMicApp
+import io.github.teamclouday.androidMic.AppPreferences
 import io.github.teamclouday.androidMic.Mode
 import io.github.teamclouday.androidMic.R
 import io.github.teamclouday.androidMic.domain.audio.CaptureGate
 import io.github.teamclouday.androidMic.domain.audio.MicAudioManager
+import io.github.teamclouday.androidMic.domain.streaming.AutoTransport
 import io.github.teamclouday.androidMic.domain.streaming.CaptureListener
 import io.github.teamclouday.androidMic.domain.streaming.CaptureMessage
 import io.github.teamclouday.androidMic.domain.streaming.MicStreamManager
+import io.github.teamclouday.androidMic.ui.MainActivity
+import io.github.teamclouday.androidMic.utils.Either
 import io.github.teamclouday.androidMic.utils.ignore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlin.time.Duration.Companion.milliseconds
 
 
@@ -44,6 +53,13 @@ const val BIND_SERVICE_ACTION = "BIND_SERVICE_ACTION"
 const val STOP_STREAM_ACTION = "STOP_STREAM_ACTION"
 const val MUTE_ACTION = "MUTE_ACTION"
 const val UNMUTE_ACTION = "UNMUTE_ACTION"
+
+/**
+ * Silent wake from [io.github.teamclouday.androidMic.ui.AutoConnectActivity].
+ * Carries [MainActivity.EXTRA_PC_IP] / [MainActivity.EXTRA_PC_PORT] and reuses
+ * the same prefs as a manual Connect.
+ */
+const val AUTO_CONNECT_ACTION = "AUTO_CONNECT_ACTION"
 
 class ForegroundService : Service() {
     private val scope = CoroutineScope(Dispatchers.Default)
@@ -110,6 +126,20 @@ class ForegroundService : Service() {
     @Volatile
     private var uiMessenger: Messenger? = null
 
+    // carried by AUTO_CONNECT_ACTION; written on the main thread in
+    // onStartCommand, read on the service handler thread
+    @Volatile
+    private var pendingPcIp: String? = null
+    @Volatile
+    private var pendingPcPort: Int = -1
+    /**
+     * Bumped for every AUTO_CONNECT_ACTION: a newer wake supersedes the
+     * retries of an older one, so a stale cycle can never tear down the
+     * connection a newer cycle just made.
+     */
+    @Volatile
+    private var wakeGeneration = 0
+
 
     override fun onCreate() {
         Log.d(TAG, "onCreate")
@@ -174,11 +204,118 @@ class ForegroundService : Service() {
                 reply(uiMessenger, ResponseData(isMuted = false))
             }
 
+            AUTO_CONNECT_ACTION -> {
+                Log.d(TAG, "AUTO_CONNECT_ACTION")
+                // startForegroundService gives us five seconds to show a
+                // notification even when the phone-side gate declines below.
+                startForeground(NOTIF_ID, messageui.getNotification(states.isMuted))
+                pendingPcIp = intent.getStringExtra(MainActivity.EXTRA_PC_IP)
+                pendingPcPort = intent.getIntExtra(MainActivity.EXTRA_PC_PORT, -1)
+                val generation = ++wakeGeneration
+                serviceHandler.post { attemptRemoteWake(generation, 0) }
+            }
+
             else -> {
                 Log.w(TAG, "unknown action for onStartCommand")
             }
         }
         return START_STICKY
+    }
+
+    /**
+     * Runs on the service handler thread, so it shares the same sequencing as
+     * a UI Connect (one `startStream` at a time). The activity already checked
+     * the gate; re-checking here closes the window between the two and also
+     * covers a service started by an old PC build.
+     */
+    private fun attemptRemoteWake(generation: Int, attempt: Int) {
+        if (generation != wakeGeneration) return
+        if (states.isStreamStarted) return
+
+        val prefs = AndroidMicApp.appModule.appPreferences
+        if (!remoteWakeAllowed(prefs)) {
+            Log.i(TAG, "remote wake: declined by the phone settings")
+            stopRemoteWake(generation)
+            return
+        }
+
+        applyRemoteAddress(prefs)
+
+        val parsed = runBlocking { CommandData.fromPref(prefs, Command.StartStream) }
+        val data = when (parsed) {
+            is Either.Right -> {
+                Log.w(TAG, "remote wake: invalid settings (${parsed.value})")
+                stopRemoteWake(generation)
+                return
+            }
+
+            is Either.Left -> parsed.value
+        }
+
+        Log.i(
+            TAG,
+            "remote wake: connecting (attempt ${attempt + 1}/${RemoteWakePolicy.MAX_ATTEMPTS})"
+        )
+        startStream(data, null)
+
+        if (states.isStreamStarted) {
+            Log.i(TAG, "remote wake: connected")
+            return
+        }
+        if (attempt + 1 >= RemoteWakePolicy.MAX_ATTEMPTS) {
+            Log.w(TAG, "remote wake: no connection after ${RemoteWakePolicy.MAX_ATTEMPTS} attempts")
+            stopRemoteWake(generation)
+            return
+        }
+
+        serviceHandler.postDelayed(
+            { attemptRemoteWake(generation, attempt + 1) },
+            RemoteWakePolicy.delayFor(attempt + 1)
+        )
+    }
+
+    private fun remoteWakeAllowed(prefs: AppPreferences): Boolean {
+        return RemoteWakePolicy.shouldWake(
+            mode = prefs.mode.getBlocking(),
+            autoConnect = prefs.autoConnect.getBlocking(),
+            paused = prefs.autoConnectPaused.getBlocking(),
+            hasRecordPermission = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED,
+            alreadyStreaming = states.isStreamStarted,
+        )
+    }
+
+    /**
+     * Only fills in what the PC knows: a real LAN address is left alone, and a
+     * port pushed with the intent is the one the reverse tunnel listens on.
+     */
+    private fun applyRemoteAddress(prefs: AppPreferences) {
+        if (pendingPcPort > 0) {
+            runBlocking { prefs.port.update(pendingPcPort.toString()) }
+        }
+
+        val ip = pendingPcIp ?: return
+        runBlocking {
+            if (AutoTransport.usableLanIp(prefs.ip.get()) == null &&
+                AutoTransport.usableLanIp(ip) != null
+            ) {
+                prefs.ip.update(ip)
+            }
+        }
+    }
+
+    private fun stopRemoteWake(generation: Int) {
+        if (generation != wakeGeneration) return
+        shutdownStream()
+        shutdownAudio()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        }
+        if (!isBind) {
+            stopService()
+        }
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
@@ -230,7 +367,7 @@ class ForegroundService : Service() {
     }
 
     // start streaming
-    private fun startStream(msg: CommandData, replyTo: Messenger) {
+    private fun startStream(msg: CommandData, replyTo: Messenger?) {
         states.isMuted = false
         // check connection state
         if (states.isStreamStarted) {
@@ -393,7 +530,7 @@ class ForegroundService : Service() {
 
 
     // start mic
-    private fun startAudio(msg: CommandData, replyTo: Messenger): Boolean {
+    private fun startAudio(msg: CommandData, replyTo: Messenger?): Boolean {
         // check audio state
         if (states.isAudioStarted) {
             reply(replyTo, ResponseData(msg = this.getString(R.string.microphone_already_started)))
