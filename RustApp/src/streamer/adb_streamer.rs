@@ -179,7 +179,19 @@ pub(crate) async fn remove_adb_reverse_proxy(
     Ok(())
 }
 
-pub(crate) async fn exec_cmd(mut cmd: Command) -> Result<String, ConnectError> {
+/// Output of a short adb command. `am start` prints `Starting: …` on stdout
+/// but reports `Error type 3` / `does not exist` on stderr, and a plain
+/// `exec_cmd` would drop the latter on the exit-0 path.
+pub(crate) struct CmdOutput {
+    pub stdout: String,
+    pub stderr: String,
+}
+
+pub(crate) async fn exec_cmd(cmd: Command) -> Result<String, ConnectError> {
+    Ok(exec_cmd_full(cmd).await?.stdout)
+}
+
+pub(crate) async fn exec_cmd_full(mut cmd: Command) -> Result<CmdOutput, ConnectError> {
     // https://learn.microsoft.com/en-us/windows/win32/procthread/process-creation-flags
     #[cfg(target_os = "windows")]
     cmd.creation_flags(0x08000000);
@@ -210,8 +222,10 @@ pub(crate) async fn exec_cmd(mut cmd: Command) -> Result<String, ConnectError> {
             stderr,
         });
     }
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    Ok(stdout)
+    Ok(CmdOutput {
+        stdout: String::from_utf8_lossy(&output.stdout).trim().to_string(),
+        stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+    })
 }
 
 /// Start the adb server without handing our pipes to the daemon.
@@ -336,6 +350,9 @@ async fn running_package(device_id: &str) -> Option<&'static str> {
 /// A missing component (`Error type 3 ... does not exist`) means the package
 /// predates the silent entry; a background-activity block shows up as
 /// "not started". Both mean this package did not wake anything.
+///
+/// `am start` splits the report: `Starting: …` goes to stdout, the `Error`
+/// lines go to stderr, so callers have to pass the two streams joined.
 pub(crate) fn am_start_failed(output: &str) -> bool {
     output.contains("Error") || output.contains("does not exist") || output.contains("not started")
 }
@@ -386,12 +403,13 @@ pub(crate) async fn wake_android_app(
             cmd.arg("--es").arg(PC_IP_EXTRA).arg(ip.to_string());
         }
 
-        match exec_cmd(cmd).await {
-            Ok(output) if !am_start_failed(&output) => {
-                info!("woke AndroidMic ({package}) on {device_id} without a window");
-                return Ok(());
-            }
-            Ok(output) => {
+        match exec_cmd_full(cmd).await {
+            Ok(out) => {
+                let output = format!("{}\n{}", out.stdout, out.stderr);
+                if !am_start_failed(&output) {
+                    info!("woke AndroidMic ({package}) on {device_id} without a window");
+                    return Ok(());
+                }
                 warn!("can't wake AndroidMic ({package}) on {device_id}: {output}");
                 last_error = Some(ConnectError::AdbStatusCommand {
                     code: None,
@@ -656,16 +674,20 @@ emulator-5554          device product:sdk_gphone64_x86_64 model:sdk_gphone64_x86
 
     #[test]
     fn am_start_errors_are_detected_even_when_adb_exits_zero() {
+        // `adb shell am start` prints the `Starting:` line on stdout ...
         let ok =
             "Starting: Intent { cmp=io.github.teamclouday.AndroidMic/.ui.AutoConnectActivity }\n";
         assert!(!am_start_failed(ok));
 
-        // Captured on a MI9 (Android 15) targeting the silent entry in a build
-        // that does not have it yet.
-        let missing = "Starting: Intent { cmp=io.github.teamclouday.AndroidMic.debug/io.github.teamclouday.androidMic.ui.NoSuchActivity }\n\
-Error type 3\n\
-Error: Activity class {io.github.teamclouday.AndroidMic.debug/io.github.teamclouday.androidMic.ui.NoSuchActivity} does not exist.\n";
-        assert!(am_start_failed(missing));
+        // ... and the failure (`Error type 3`, `does not exist`) on stderr.
+        // `exec_cmd_full` joins both, so the check must see the same text it
+        // would get from a failed wake.
+        let missing = format!(
+            "{}\n{}",
+            ok.trim(),
+            "Error type 3\nError: Activity class {io.github.teamclouday.AndroidMic.debug/io.github.teamclouday.androidMic.ui.NoSuchActivity} does not exist."
+        );
+        assert!(am_start_failed(&missing));
 
         let blocked =
             "Warning: Activity not started, its current task has been brought to the front\n";
