@@ -98,10 +98,10 @@ class AutoConnectActivity : Activity() {
         }
     }
 
-    /** `getLaunchedFromUid` is public since Android 5.1, so 5.1–13 can still
-     *  compare against the shell uid instead of accepting everyone. */
+    /** `getLaunchedFromUid` is public only since Android 14, same as the
+     *  package name; below that the caller is unknown and accepted. */
     private fun launchedFromUidOrUnknown(): Int {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             launchedFromUid
         } else {
             UNKNOWN_UID
