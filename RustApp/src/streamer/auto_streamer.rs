@@ -1,6 +1,7 @@
 use anyhow::Result;
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -13,8 +14,8 @@ use crate::{
 use super::{
     AudioStream, ConnectError, StreamerTrait, TransportPath,
     adb_streamer::{
-        self, DeviceKind, ensure_reverse_proxy, launch_android_app, probe_devices,
-        remove_adb_reverse_proxy, reverse_mapping_present, start_adb_server,
+        self, DeviceKind, ensure_reverse_proxy, probe_devices, remove_adb_reverse_proxy,
+        reverse_mapping_present, start_adb_server, wake_android_app,
     },
     tcp_streamer::{TcpStreamer, TcpStreamerState},
 };
@@ -22,10 +23,86 @@ use super::{
 /// How often the watcher re-reads `adb devices`. Kept at the same cadence as
 /// the ADB watcher so both transports react to a plug within one tick.
 const DEVICE_POLL_INTERVAL: Duration = Duration::from_secs(2);
-/// Floor between two `am start` calls. A tunnel that keeps vanishing (an adb
-/// server in a restart loop, a flapping cable) would otherwise relaunch the
-/// phone app on every tick, and each launch restarts a running `Auto` stream.
-const RELAUNCH_MIN_INTERVAL: Duration = Duration::from_secs(10);
+/// Floor between two silent wakes of the same serial. A tunnel that keeps
+/// vanishing (an adb server in a restart loop, a flapping cable) would
+/// otherwise ask the phone to connect on every tick.
+const WAKE_BACKOFF: [Duration; 4] = [
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+    Duration::from_secs(120),
+    Duration::from_secs(600),
+];
+/// A serial quiet for this long starts over at the shortest interval. Strictly
+/// larger than the top rung of [`WAKE_BACKOFF`], so the last rung is reachable
+/// on its own instead of collapsing into the reset.
+const WAKE_QUIET_RESET: Duration = Duration::from_secs(900);
+
+/// Per-serial wake throttle, shared by every watcher in the process.
+///
+/// The watcher is restarted on every Connect (`AutoStreamer::new`), so a
+/// per-loop `Instant` would forget the last wake and a flapping cable could
+/// relaunch the app on each reconnect. Backing off per serial instead of per
+/// streamer keeps one bad device from consuming the whole budget.
+#[derive(Debug, Default)]
+struct WakeEntry {
+    last: Option<Instant>,
+    streak: u32,
+}
+
+#[derive(Debug, Default)]
+struct WakeGate {
+    entries: HashMap<String, WakeEntry>,
+}
+
+impl WakeGate {
+    fn allow(&mut self, serial: &str, now: Instant) -> bool {
+        if !self.entries.contains_key(serial) {
+            // forget serials that have been quiet long enough to have reset
+            // anyway; the map is tiny (one entry per device) but it should not
+            // grow with every serial a machine has ever seen
+            self.entries.retain(|_, entry| match entry.last {
+                None => true,
+                Some(last) => now.saturating_duration_since(last) < WAKE_QUIET_RESET,
+            });
+            self.entries.insert(serial.to_string(), WakeEntry::default());
+        }
+        let entry = self
+            .entries
+            .get_mut(serial)
+            .expect("just inserted the entry");
+
+        if entry
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) >= WAKE_QUIET_RESET)
+        {
+            entry.streak = 0;
+        }
+
+        // streak counts the wakes already sent: 0 is the first one, 1 means
+        // the next one has to wait `WAKE_BACKOFF[0]`, and so on.
+        let delay = if entry.streak == 0 {
+            Duration::ZERO
+        } else {
+            WAKE_BACKOFF[(entry.streak as usize - 1).min(WAKE_BACKOFF.len() - 1)]
+        };
+        if entry
+            .last
+            .is_some_and(|last| now.saturating_duration_since(last) < delay)
+        {
+            return false;
+        }
+
+        entry.last = Some(now);
+        entry.streak = entry.streak.saturating_add(1);
+        true
+    }
+}
+
+static WAKE_GATE: OnceLock<Mutex<WakeGate>> = OnceLock::new();
+
+fn wake_gate() -> &'static Mutex<WakeGate> {
+    WAKE_GATE.get_or_init(|| Mutex::new(WakeGate::default()))
+}
 
 /// Automatic transport: one wildcard listener that serves both paths.
 ///
@@ -43,26 +120,33 @@ pub struct AutoStreamer {
     usb_kick: Arc<Notify>,
 }
 
-/// Log `note` only when it differs from the previous one, so a cable that stays
-/// plugged in without authorization produces one line instead of one per tick.
-/// Launch the phone app, rate-limited across the whole watch loop.
-async fn launch_throttled(
+/// Wake the phone app, backing off per serial across the whole process.
+///
+/// Shared by every wake path — the Auto watcher, the ADB watcher and the
+/// explicit-ADB startup — so a flapping cable cannot wake the phone on every
+/// replug just because the mode is not `Auto`.
+pub(crate) async fn wake_if_due(
     serial: &str,
     fallback_ip: Option<IpAddr>,
     port: u16,
-    last_launch: &mut Option<Instant>,
     note: &mut Option<String>,
 ) {
-    if last_launch.is_some_and(|at| at.elapsed() < RELAUNCH_MIN_INTERVAL) {
+    let allowed = {
+        let mut gate = wake_gate().lock().expect("wake gate poisoned");
+        gate.allow(serial, Instant::now())
+    };
+    if !allowed {
+        debug!("wake for {serial} deferred by the per-device backoff");
         return;
     }
-    *last_launch = Some(Instant::now());
 
-    if let Err(e) = launch_android_app(serial, fallback_ip, port).await {
-        note_once(note, format!("can't auto-start AndroidMic on {serial}: {e}"));
+    if let Err(e) = wake_android_app(serial, fallback_ip, port).await {
+        note_once(note, format!("can't wake AndroidMic on {serial}: {e}"));
     }
 }
 
+/// Log `note` only when it differs from the previous one, so a cable that stays
+/// plugged in without authorization produces one line instead of one per tick.
 fn note_once(last: &mut Option<String>, note: String) {
     if last.as_deref() != Some(note.as_str()) {
         warn!("{note}");
@@ -84,7 +168,6 @@ fn spawn_device_watch(
         // tracker per failure category: clearing one must not silence another
         let mut adb_note: Option<String> = None;
         let mut device_note: Option<String> = None;
-        let mut last_launch: Option<Instant> = None;
 
         // Cold start: the first `adb devices` would otherwise have to launch the
         // server itself and can block on the pipes the daemon inherits.
@@ -98,9 +181,11 @@ fn spawn_device_watch(
                 }
                 Err(e) => {
                     // No `adb` binary or a dead server: stay in the listening
-                    // state (AC7) and retry at the poll cadence.
+                    // state (AC7) and retry at the poll cadence. The attached
+                    // set deliberately survives this: forgetting it would turn
+                    // the next successful poll into a fake attach edge, and
+                    // every adb restart would wake the phone again.
                     note_once(&mut adb_note, format!("adb unavailable: {e}"));
-                    attached.clear();
                     tokio::time::sleep(DEVICE_POLL_INTERVAL).await;
                     continue;
                 }
@@ -130,14 +215,7 @@ fn spawn_device_watch(
                                 // the kick only once the tunnel is up, so the
                                 // phone's re-dial finds loopback serviceable.
                                 usb_kick.notify_one();
-                                launch_throttled(
-                                    serial,
-                                    fallback_ip,
-                                    port,
-                                    &mut last_launch,
-                                    &mut device_note,
-                                )
-                                .await;
+                                wake_if_due(serial, fallback_ip, port, &mut device_note).await;
                             }
                             Err(e) => note_once(
                                 &mut device_note,
@@ -159,14 +237,8 @@ fn spawn_device_watch(
                                         // The tunnel coming back does not mean the
                                         // phone is still streaming: an adb server
                                         // restart took the app down with it.
-                                        launch_throttled(
-                                            serial,
-                                            fallback_ip,
-                                            port,
-                                            &mut last_launch,
-                                            &mut device_note,
-                                        )
-                                        .await;
+                                        wake_if_due(serial, fallback_ip, port, &mut device_note)
+                                            .await;
                                     }
                                     Err(e) => note_once(
                                         &mut device_note,
@@ -372,5 +444,69 @@ impl Drop for AutoStreamer {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod wake_gate_tests {
+    use super::*;
+
+    #[test]
+    fn first_wake_is_immediate_and_the_next_one_waits() {
+        let mut gate = WakeGate::default();
+        let t0 = Instant::now();
+
+        assert!(gate.allow("serial", t0));
+        assert!(!gate.allow("serial", t0 + Duration::from_secs(5)));
+        assert!(gate.allow("serial", t0 + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn every_wake_doubles_the_window_up_to_ten_minutes() {
+        let mut gate = WakeGate::default();
+        let t0 = Instant::now();
+
+        assert!(gate.allow("s", t0));
+        // second wake: first interval is 10s
+        assert!(gate.allow("s", t0 + Duration::from_secs(10)));
+        // third wake: 30s after the second
+        assert!(!gate.allow("s", t0 + Duration::from_secs(30)));
+        assert!(gate.allow("s", t0 + Duration::from_secs(40)));
+        // fourth wake: 2min after the third
+        assert!(!gate.allow("s", t0 + Duration::from_secs(140)));
+        assert!(gate.allow("s", t0 + Duration::from_secs(160)));
+        // fifth wake: 10min after the fourth — the ladder's top rung, not the
+        // quiet reset
+        assert!(!gate.allow("s", t0 + Duration::from_secs(700)));
+        assert!(gate.allow("s", t0 + Duration::from_secs(760)));
+        // the top rung still holds after it was reached once
+        assert!(!gate.allow("s", t0 + Duration::from_secs(770)));
+        assert!(!gate.allow("s", t0 + Duration::from_secs(1000)));
+        assert!(gate.allow("s", t0 + Duration::from_secs(1360)));
+        assert!(!gate.allow("s", t0 + Duration::from_secs(1365)));
+    }
+
+    #[test]
+    fn a_long_quiet_spell_resets_the_streak() {
+        let mut gate = WakeGate::default();
+        let t0 = Instant::now();
+        assert!(gate.allow("s", t0));
+        assert!(gate.allow("s", t0 + Duration::from_secs(10)));
+
+        // fifteen minutes after the last wake — longer than the top rung — the
+        // serial starts over at the 10s interval
+        assert!(gate.allow("s", t0 + Duration::from_secs(910)));
+        assert!(!gate.allow("s", t0 + Duration::from_secs(915)));
+    }
+
+    #[test]
+    fn serials_do_not_share_the_budget() {
+        let mut gate = WakeGate::default();
+        let t0 = Instant::now();
+
+        assert!(gate.allow("a", t0));
+        assert!(gate.allow("b", t0));
+        assert!(!gate.allow("a", t0 + Duration::from_secs(5)));
+        assert!(gate.allow("b", t0 + Duration::from_secs(10)));
     }
 }

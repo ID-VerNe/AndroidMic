@@ -50,6 +50,22 @@
                 android:resource="@xml/accessory_filter" />
         </activity>
 
+        <!--
+            Silent entry used by the PC (`adb shell am start`) after it built
+            the adb reverse tunnel. No window, no recents entry: it forwards the
+            auto-connect extras to ForegroundService and finishes in onCreate.
+            A caller check drops strangers where the ROM reports the caller;
+            unknown provenance (a MI9 / Android 15 shell launch reports none) is
+            accepted, which is the same reachability MainActivity always had.
+        -->
+        <activity
+            android:name="io.github.teamclouday.androidMic.ui.AutoConnectActivity"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@android:style/Theme.NoDisplay" />
+
         <service
             android:name="io.github.teamclouday.androidMic.domain.service.ForegroundService"
             android:foregroundServiceType="microphone" />
