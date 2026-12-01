@@ -126,12 +126,6 @@ class ForegroundService : Service() {
     @Volatile
     private var uiMessenger: Messenger? = null
 
-    // carried by AUTO_CONNECT_ACTION; written on the main thread in
-    // onStartCommand, read on the service handler thread
-    @Volatile
-    private var pendingPcIp: String? = null
-    @Volatile
-    private var pendingPcPort: Int = -1
     /**
      * Bumped for every AUTO_CONNECT_ACTION: a newer wake supersedes the
      * retries of an older one, so a stale cycle can never tear down the
@@ -206,13 +200,24 @@ class ForegroundService : Service() {
 
             AUTO_CONNECT_ACTION -> {
                 Log.d(TAG, "AUTO_CONNECT_ACTION")
-                // startForegroundService gives us five seconds to show a
-                // notification even when the phone-side gate declines below.
-                startForeground(NOTIF_ID, messageui.getNotification(states.isMuted))
-                pendingPcIp = intent.getStringExtra(MainActivity.EXTRA_PC_IP)
-                pendingPcPort = intent.getIntExtra(MainActivity.EXTRA_PC_PORT, -1)
                 val generation = ++wakeGeneration
-                serviceHandler.post { attemptRemoteWake(generation, 0) }
+                // startForegroundService gives us five seconds to show a
+                // notification, and a wake that arrives after the trampoline
+                // finished can be past the foreground-service window. A throw
+                // here would otherwise leave a dead service instead of a
+                // declined wake.
+                try {
+                    startForeground(NOTIF_ID, messageui.getNotification(states.isMuted))
+                } catch (e: Exception) {
+                    Log.w(TAG, "remote wake: can't enter the foreground", e)
+                    serviceHandler.post { stopRemoteWake(generation) }
+                    return START_STICKY
+                }
+                // the address rides along with this wake only; a newer wake
+                // must not reuse the older cycle's retries
+                val pcIp = intent.getStringExtra(MainActivity.EXTRA_PC_IP)
+                val pcPort = intent.getIntExtra(MainActivity.EXTRA_PC_PORT, -1)
+                serviceHandler.post { attemptRemoteWake(generation, 0, pcIp, pcPort) }
             }
 
             else -> {
@@ -228,7 +233,7 @@ class ForegroundService : Service() {
      * the gate; re-checking here closes the window between the two and also
      * covers a service started by an old PC build.
      */
-    private fun attemptRemoteWake(generation: Int, attempt: Int) {
+    private fun attemptRemoteWake(generation: Int, attempt: Int, pcIp: String?, pcPort: Int) {
         if (generation != wakeGeneration) return
         if (states.isStreamStarted) return
 
@@ -239,7 +244,7 @@ class ForegroundService : Service() {
             return
         }
 
-        applyRemoteAddress(prefs)
+        applyRemoteAddress(prefs, pcIp, pcPort)
 
         val parsed = runBlocking { CommandData.fromPref(prefs, Command.StartStream) }
         val data = when (parsed) {
@@ -269,7 +274,7 @@ class ForegroundService : Service() {
         }
 
         serviceHandler.postDelayed(
-            { attemptRemoteWake(generation, attempt + 1) },
+            { attemptRemoteWake(generation, attempt + 1, pcIp, pcPort) },
             RemoteWakePolicy.delayFor(attempt + 1)
         )
     }
@@ -291,12 +296,12 @@ class ForegroundService : Service() {
      * Only fills in what the PC knows: a real LAN address is left alone, and a
      * port pushed with the intent is the one the reverse tunnel listens on.
      */
-    private fun applyRemoteAddress(prefs: AppPreferences) {
-        if (pendingPcPort > 0) {
-            runBlocking { prefs.port.update(pendingPcPort.toString()) }
+    private fun applyRemoteAddress(prefs: AppPreferences, pcIp: String?, pcPort: Int) {
+        if (pcPort > 0) {
+            runBlocking { prefs.port.update(pcPort.toString()) }
         }
 
-        val ip = pendingPcIp ?: return
+        val ip = pcIp ?: return
         runBlocking {
             if (AutoTransport.usableLanIp(prefs.ip.get()) == null &&
                 AutoTransport.usableLanIp(ip) != null

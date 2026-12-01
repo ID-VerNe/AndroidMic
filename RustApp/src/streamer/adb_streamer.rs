@@ -12,6 +12,7 @@ use crate::{
 
 use super::{
     AudioStream, ConnectError, StreamerTrait, TransportPath,
+    auto_streamer::wake_if_due,
     tcp_streamer::{TcpStreamer, TcpStreamerState},
 };
 
@@ -348,13 +349,24 @@ async fn running_package(device_id: &str) -> Option<&'static str> {
 
 /// Whether `am start` printed an error even though the command exited zero.
 /// A missing component (`Error type 3 ... does not exist`) means the package
-/// predates the silent entry; a background-activity block shows up as
-/// "not started". Both mean this package did not wake anything.
+/// predates the silent entry; a blocked start shows up as a `SecurityException`
+/// or another `java.lang.*` line. Both mean this package did not wake anything.
+///
+/// `Warning: Activity not started, its current task has been brought to the
+/// front` is a **success** (the activity was already on top), so the match is
+/// deliberately limited to error lines instead of substrings such as
+/// "not started".
 ///
 /// `am start` splits the report: `Starting: …` goes to stdout, the `Error`
 /// lines go to stderr, so callers have to pass the two streams joined.
 pub(crate) fn am_start_failed(output: &str) -> bool {
-    output.contains("Error") || output.contains("does not exist") || output.contains("not started")
+    output.lines().map(str::trim).any(|line| {
+        line.starts_with("Error:")
+            || line.starts_with("java.lang.")
+            || line.contains("Error type 3")
+            || line.contains("does not exist")
+            || line.contains("unable to resolve")
+    })
 }
 
 /// Ask the phone app to connect over the tunnel without showing a window.
@@ -450,10 +462,11 @@ fn spawn_device_watch(port: u16, initially_present: bool) -> JoinHandle<()> {
                 match recreate_reverse_proxies(&devices, port).await {
                     Ok(()) => {
                         present = true;
+                        let mut device_note = None;
                         for device_id in &devices {
-                            if let Err(e) = wake_android_app(device_id, None, port).await {
-                                warn!("can't wake AndroidMic on {device_id}: {e}");
-                            }
+                            // a flapping cable re-attaches the device, but it
+                            // must not wake the phone on every replug
+                            wake_if_due(device_id, None, port, &mut device_note).await;
                         }
                     }
                     Err(e) => warn!("can't create adb reverse proxy: {e}"),
@@ -487,10 +500,11 @@ pub async fn new(
 
     if present {
         recreate_reverse_proxies(&devices, port).await?;
+        let mut note = None;
         for device_id in &devices {
-            if let Err(e) = wake_android_app(device_id, None, port).await {
-                warn!("can't wake AndroidMic on {device_id}: {e}");
-            }
+            // explicit ADB mode used to wake on every Connect; keep the
+            // process-wide backoff so it obeys the same floor
+            wake_if_due(device_id, None, port, &mut note).await;
         }
     } else {
         info!("no adb device at startup, waiting for one on port {port}");
@@ -689,8 +703,24 @@ emulator-5554          device product:sdk_gphone64_x86_64 model:sdk_gphone64_x86
         );
         assert!(am_start_failed(&missing));
 
-        let blocked =
-            "Warning: Activity not started, its current task has been brought to the front\n";
+        // Neither stream on its own is mistaken for the other: a bare
+        // `Starting:` line never fails, and the stderr lines alone still do.
+        let stderr_only = "Error type 3\nError: Activity class {x/y} does not exist.";
+        assert!(am_start_failed(stderr_only));
+
+        // These "not started" lines are *successes* (the activity was already
+        // on top). Reading them as failures would wake every installed package.
+        for warning in [
+            "Warning: Activity not started, its current task has been brought to the front",
+            "Warning: Activity not started, intent has been delivered to currently running top-most instance",
+            "Warning: Activity not started, switched to the current task",
+            "Warning: Activity not started, its switches have been canceled",
+        ] {
+            assert!(!am_start_failed(warning), "false failure on: {warning}");
+        }
+
+        // A blocked background start is a real failure.
+        let blocked = "java.lang.SecurityException: Permission Denial: startActivity";
         assert!(am_start_failed(blocked));
     }
 }

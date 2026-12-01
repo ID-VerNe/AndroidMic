@@ -32,8 +32,10 @@ const WAKE_BACKOFF: [Duration; 4] = [
     Duration::from_secs(120),
     Duration::from_secs(600),
 ];
-/// A serial quiet for this long starts over at the shortest interval.
-const WAKE_QUIET_RESET: Duration = Duration::from_secs(600);
+/// A serial quiet for this long starts over at the shortest interval. Strictly
+/// larger than the top rung of [`WAKE_BACKOFF`], so the last rung is reachable
+/// on its own instead of collapsing into the reset.
+const WAKE_QUIET_RESET: Duration = Duration::from_secs(900);
 
 /// Per-serial wake throttle, shared by every watcher in the process.
 ///
@@ -54,11 +56,24 @@ struct WakeGate {
 
 impl WakeGate {
     fn allow(&mut self, serial: &str, now: Instant) -> bool {
-        let entry = self.entries.entry(serial.to_string()).or_default();
+        if !self.entries.contains_key(serial) {
+            // forget serials that have been quiet long enough to have reset
+            // anyway; the map is tiny (one entry per device) but it should not
+            // grow with every serial a machine has ever seen
+            self.entries.retain(|_, entry| match entry.last {
+                None => true,
+                Some(last) => now.saturating_duration_since(last) < WAKE_QUIET_RESET,
+            });
+            self.entries.insert(serial.to_string(), WakeEntry::default());
+        }
+        let entry = self
+            .entries
+            .get_mut(serial)
+            .expect("just inserted the entry");
 
         if entry
             .last
-            .is_some_and(|last| now.duration_since(last) >= WAKE_QUIET_RESET)
+            .is_some_and(|last| now.saturating_duration_since(last) >= WAKE_QUIET_RESET)
         {
             entry.streak = 0;
         }
@@ -72,7 +87,7 @@ impl WakeGate {
         };
         if entry
             .last
-            .is_some_and(|last| now.duration_since(last) < delay)
+            .is_some_and(|last| now.saturating_duration_since(last) < delay)
         {
             return false;
         }
@@ -106,7 +121,11 @@ pub struct AutoStreamer {
 }
 
 /// Wake the phone app, backing off per serial across the whole process.
-async fn wake_if_due(
+///
+/// Shared by every wake path — the Auto watcher, the ADB watcher and the
+/// explicit-ADB startup — so a flapping cable cannot wake the phone on every
+/// replug just because the mode is not `Auto`.
+pub(crate) async fn wake_if_due(
     serial: &str,
     fallback_ip: Option<IpAddr>,
     port: u16,
@@ -456,12 +475,15 @@ mod wake_gate_tests {
         // fourth wake: 2min after the third
         assert!(!gate.allow("s", t0 + Duration::from_secs(140)));
         assert!(gate.allow("s", t0 + Duration::from_secs(160)));
-        // fifth wake: 10min after the fourth; that gap is also the quiet
-        // reset, so the interval returns to the shortest one afterwards
+        // fifth wake: 10min after the fourth — the ladder's top rung, not the
+        // quiet reset
         assert!(!gate.allow("s", t0 + Duration::from_secs(700)));
         assert!(gate.allow("s", t0 + Duration::from_secs(760)));
-        assert!(!gate.allow("s", t0 + Duration::from_secs(765)));
-        assert!(gate.allow("s", t0 + Duration::from_secs(770)));
+        // the top rung still holds after it was reached once
+        assert!(!gate.allow("s", t0 + Duration::from_secs(770)));
+        assert!(!gate.allow("s", t0 + Duration::from_secs(1000)));
+        assert!(gate.allow("s", t0 + Duration::from_secs(1360)));
+        assert!(!gate.allow("s", t0 + Duration::from_secs(1365)));
     }
 
     #[test]
@@ -471,9 +493,10 @@ mod wake_gate_tests {
         assert!(gate.allow("s", t0));
         assert!(gate.allow("s", t0 + Duration::from_secs(10)));
 
-        // ten minutes after the last wake the serial starts over at 10s
-        assert!(gate.allow("s", t0 + Duration::from_secs(610)));
-        assert!(!gate.allow("s", t0 + Duration::from_secs(615)));
+        // fifteen minutes after the last wake — longer than the top rung — the
+        // serial starts over at the 10s interval
+        assert!(gate.allow("s", t0 + Duration::from_secs(910)));
+        assert!(!gate.allow("s", t0 + Duration::from_secs(915)));
     }
 
     #[test]

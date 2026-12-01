@@ -85,11 +85,7 @@ class AutoConnectActivity : Activity() {
     private fun isFromShell(): Boolean {
         val pkg = callerPackage()
         if (pkg != null) return pkg == SHELL_PACKAGE
-        val uid = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            launchedFromUid
-        } else {
-            UNKNOWN_UID
-        }
+        val uid = launchedFromUidOrUnknown()
         return uid == Process.SHELL_UID || uid == UNKNOWN_UID
     }
 
@@ -102,12 +98,19 @@ class AutoConnectActivity : Activity() {
         }
     }
 
-    private fun launchedFrom(): String {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            launchedFromUid.toString()
+    /** `getLaunchedFromUid` is public since Android 5.1, so 5.1–13 can still
+     *  compare against the shell uid instead of accepting everyone. */
+    private fun launchedFromUidOrUnknown(): Int {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP_MR1) {
+            launchedFromUid
         } else {
-            "unknown"
+            UNKNOWN_UID
         }
+    }
+
+    private fun launchedFrom(): String {
+        val uid = launchedFromUidOrUnknown()
+        return if (uid == UNKNOWN_UID) "unknown" else uid.toString()
     }
 
     companion object {
