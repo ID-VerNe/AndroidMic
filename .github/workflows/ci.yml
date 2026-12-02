@@ -92,6 +92,10 @@ jobs:
         working-directory: ./Android
         run: ./gradlew assembleDebug
 
+      - name: Run unit tests
+        working-directory: ./Android
+        run: ./gradlew testDebugUnitTest
+
       - name: Upload debug APK
         uses: actions/upload-artifact@v7
         with:
