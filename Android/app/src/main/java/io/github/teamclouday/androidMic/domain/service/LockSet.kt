@@ -9,6 +9,10 @@ package io.github.teamclouday.androidMic.domain.service
  * engage stay held. This is what stops a partially acquired Wi-Fi lock set
  * from leaking when the platform refuses the second lock type.
  *
+ * On [disengage] every held handle is released. A handle whose release threw
+ * stays in the set (and keeps [isHeld] true) instead of being dropped: the
+ * next [disengage] retries it, and only a released handle is removed.
+ *
  * The set is engaged once while a connection is up and released once when it
  * tears down; repeated calls are no-ops.
  */
@@ -43,7 +47,15 @@ class LockSet(
 
     @Synchronized
     fun disengage() {
-        held.forEach { runCatching { it.disengage() } }
+        val stillHeld = mutableListOf<LockHandle>()
+        for (handle in held) {
+            val released = runCatching { handle.disengage() }.isSuccess
+            // A failing release keeps its handle in the set for a retry; the
+            // same applies if the platform still reports the lock held after
+            // a call that returned normally.
+            if (!released || handle.isHeld) stillHeld += handle
+        }
         held.clear()
+        held += stillHeld
     }
 }

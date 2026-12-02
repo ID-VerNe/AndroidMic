@@ -99,18 +99,28 @@ class LockSetTest {
     }
 
     @Test
-    fun `release failure does not block the other locks`() {
-        val first = FakeHandle()
+    fun `release failure keeps the failed handle for a later retry`() {
+        val first = FakeHandle(failDisengage = true)
         val second = FakeHandle()
         val set = LockSet(listOf({ first }, { second }))
         set.engage()
-        first.failDisengage = true
 
         set.disengage()
 
+        // The other locks still release; the failed handle stays in the set.
         assertFalse(second.isHeld)
         assertEquals(1, second.disengages)
+        assertTrue(first.isHeld)
+        assertTrue(set.isHeld)
+        assertEquals(1, first.disengageCalls)
+
+        first.failDisengage = false
+        set.disengage()
+
+        assertFalse(first.isHeld)
         assertFalse(set.isHeld)
+        assertEquals(2, first.disengageCalls)
+        assertEquals(1, first.disengages)
     }
 
     @Test
