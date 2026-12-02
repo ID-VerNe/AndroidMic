@@ -550,40 +550,25 @@ class ForegroundService : Service() {
         }
 
         val factories: List<() -> LockHandle> = modes.map { mode ->
-            { WifiLockHandle(wifiManager, mode, "AndroidMic:stream") }
+            {
+                WifiLockHandle {
+                    wifiManager.createWifiLock(mode, "AndroidMic:stream").asPlatformLock()
+                }
+            }
         }
         return LockSet(factories, onFailure = { e ->
-            Log.w(TAG, "failed to acquire Wi-Fi lock: ${e.message}; continuing without it")
+            Log.w(TAG, "failed to update Wi-Fi lock: ${e.message}; continuing without it")
         })
     }
 
-    /** One platform Wi-Fi lock; idempotent and safe to half-acquire. */
-    private class WifiLockHandle(
-        private val wifiManager: WifiManager,
-        private val mode: Int,
-        private val tag: String,
-    ) : LockHandle {
-        private var lock: WifiManager.WifiLock? = null
-
-        override val isHeld: Boolean get() = lock?.isHeld == true
-
-        override fun engage() {
-            if (lock?.isHeld == true) return
-            val acquired = wifiManager.createWifiLock(mode, tag)
-            acquired.setReferenceCounted(false)
-            try {
-                acquired.acquire()
-            } catch (e: Exception) {
-                if (acquired.isHeld) acquired.release()
-                throw e
-            }
-            lock = acquired
-        }
-
-        override fun disengage() {
-            val current = lock
-            lock = null
-            current?.let { if (it.isHeld) it.release() }
+    /** Adapt a real [WifiManager.WifiLock] to the injectable lock abstraction. */
+    private fun WifiManager.WifiLock.asPlatformLock(): PlatformWifiLock {
+        setReferenceCounted(false)
+        val platformLock = this
+        return object : PlatformWifiLock {
+            override val isHeld: Boolean get() = platformLock.isHeld
+            override fun acquire() = platformLock.acquire()
+            override fun release() = platformLock.release()
         }
     }
 

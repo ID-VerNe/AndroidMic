@@ -13,7 +13,6 @@ class LockSetTest {
     ) : LockHandle {
         var engageCalls = 0
         var disengageCalls = 0
-        var engages = 0
         var disengages = 0
 
         private var held = false
@@ -25,7 +24,6 @@ class LockSetTest {
             if (held) return
             if (failEngage) throw IllegalStateException("engage refused")
             held = true
-            engages++
         }
 
         override fun disengage() {
@@ -99,18 +97,50 @@ class LockSetTest {
     }
 
     @Test
-    fun `release failure does not block the other locks`() {
-        val first = FakeHandle()
+    fun `release failure keeps the failed handle for a later retry`() {
+        val first = FakeHandle(failDisengage = true)
         val second = FakeHandle()
         val set = LockSet(listOf({ first }, { second }))
         set.engage()
-        first.failDisengage = true
 
         set.disengage()
 
+        // The other locks still release; the failed handle stays in the set.
         assertFalse(second.isHeld)
         assertEquals(1, second.disengages)
+        assertTrue(first.isHeld)
+        assertTrue(set.isHeld)
+        assertEquals(1, first.disengageCalls)
+
+        first.failDisengage = false
+        set.disengage()
+
+        assertFalse(first.isHeld)
         assertFalse(set.isHeld)
+        assertEquals(2, first.disengageCalls)
+        assertEquals(1, first.disengages)
+    }
+
+    @Test
+    fun `reconnect after a partial release re-acquires only the missing lock`() {
+        val retained = FakeHandle(failDisengage = true)
+        val released = FakeHandle()
+        val set = LockSet(listOf({ retained }, { released }))
+
+        set.engage()
+        set.disengage()
+
+        // The retained handle keeps its slot; the released handle's slot clears.
+        assertTrue(retained.isHeld)
+        assertFalse(released.isHeld)
+
+        set.engage()
+
+        // The still-held lock is not re-acquired; the missing one is taken again.
+        assertEquals(1, retained.engageCalls)
+        assertTrue(retained.isHeld)
+        assertEquals(2, released.engageCalls)
+        assertTrue(released.isHeld)
     }
 
     @Test

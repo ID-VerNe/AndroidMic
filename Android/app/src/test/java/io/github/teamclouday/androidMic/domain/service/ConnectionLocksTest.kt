@@ -87,8 +87,8 @@ class ConnectionLocksTest {
         f.locks.onConnected(Mode.WIFI)
         f.locks.onConnected(Mode.WIFI)
 
-        assertEquals(1, f.cpu.engages)
-        assertEquals(1, f.wifi.engages)
+        assertEquals(1, f.cpu.engageCalls)
+        assertEquals(1, f.wifi.engageCalls)
     }
 
     @Test
