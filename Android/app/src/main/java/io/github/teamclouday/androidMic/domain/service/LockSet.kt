@@ -29,7 +29,7 @@ class LockSet(
     private val slots = MutableList<LockHandle?>(factories.size) { null }
 
     val isHeld: Boolean
-        @Synchronized get() = slots.any { it?.isHeld == true }
+        @Synchronized get() = slots.any { runCatching { it?.isHeld == true }.getOrDefault(false) }
 
     @Synchronized
     fun engage() {
