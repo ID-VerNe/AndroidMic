@@ -15,22 +15,22 @@ package io.github.teamclouday.androidMic.domain.service
 class StreamWakeLock(
     private val acquire: () -> Unit,
     private val release: () -> Unit,
-) {
+) : LockHandle {
 
     private var held = false
 
-    val isHeld: Boolean
+    override val isHeld: Boolean
         @Synchronized get() = held
 
     @Synchronized
-    fun engage() {
+    override fun engage() {
         if (held) return
         acquire()
         held = true
     }
 
     @Synchronized
-    fun disengage() {
+    override fun disengage() {
         if (!held) return
         held = false
         release()

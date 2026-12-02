@@ -119,9 +119,26 @@ class ForegroundService : Service() {
 
     /** Partial CPU wake lock held while a stream is up: see [acquireCpuWakeLock]. */
     private var cpuWakeLock: PowerManager.WakeLock? = null
-    private val cpuWakeGuard = StreamWakeLock(
+    private val cpuLockHandle = StreamWakeLock(
         acquire = ::acquireCpuWakeLock,
         release = ::releaseCpuWakeLock,
+    )
+    private val wifiLockHandle = object : LockHandle {
+        override val isHeld: Boolean get() = wifiLocks.any { it.isHeld }
+        override fun engage() = acquireWifiLocks()
+        override fun disengage() = releaseWifiLocks()
+    }
+
+    /**
+     * Connection-scoped locks: CPU always, Wi-Fi only on Wi-Fi transports.
+     * Any lock failure is logged and swallowed so streaming stays fail-open.
+     */
+    private val connectionLocks = ConnectionLocks(
+        cpu = cpuLockHandle,
+        wifi = wifiLockHandle,
+        onFailure = { name, e ->
+            Log.w(TAG, "failed to update $name: ${e.message}; continuing without it")
+        },
     )
 
 
@@ -360,8 +377,7 @@ class ForegroundService : Service() {
         Log.d(TAG, "stopService")
         managerAudio?.shutdown()
         managerAudio = null
-        releaseWifiLocks()
-        cpuWakeGuard.disengage()
+        connectionLocks.onDisconnected()
         managerStream?.shutdown()
         managerStream = null
         serviceLooper.quitSafely()
@@ -469,18 +485,12 @@ class ForegroundService : Service() {
         )
 
         states.isStreamStarted = true
-        // AUTO rides Wi-Fi whenever the cable is out, so it keeps the same
-        // performance locks as the manual network transports.
-        if (msg.mode == Mode.WIFI || msg.mode == Mode.UDP || msg.mode == Mode.AUTO) {
-            acquireWifiLocks()
-        }
-        // On-demand capture sleeps the mic between demands. Without this the
-        // CPU suspends too, the capture loop's 100 ms gate poll stops firing on
-        // time and the next CaptureControl can take 1-2 s to reach
-        // startRecording() (issue #56). Legacy always-on streaming was kept
-        // awake by AudioFlinger's own AudioIn lock; hold one ourselves while a
-        // stream is up so on-demand gets the same responsiveness.
-        engageCpuWakeLock()
+        // On-demand capture sleeps the mic between demands, so the CPU and the
+        // Wi-Fi link must stay responsive while the PC may ask for audio. The
+        // CPU lock replaces the wake lock AudioFlinger used to hold for legacy
+        // always-on streaming; the Wi-Fi locks are only for Wi-Fi transports
+        // (issue #56). ConnectionLocks keeps that policy testable.
+        connectionLocks.onConnected(msg.mode)
         Log.d(TAG, "startStream [connected]")
 
         reply(
@@ -520,8 +530,7 @@ class ForegroundService : Service() {
         managerStream?.shutdown()
         managerStream = null
         states.isStreamStarted = false
-        releaseWifiLocks()
-        cpuWakeGuard.disengage()
+        connectionLocks.onDisconnected()
         captureGate?.reset()
         captureGate = null
     }
@@ -548,20 +557,6 @@ class ForegroundService : Service() {
     private fun releaseWifiLocks() {
         wifiLocks.forEach { if (it.isHeld) it.release() }
         wifiLocks = emptyList()
-    }
-
-    /**
-     * Take the connection-scoped partial CPU wake lock.
-     *
-     * Failure is non-fatal: a device that rejects the wake lock (vendor policy)
-     * must still stream, just with the previous wake-up latency.
-     */
-    private fun engageCpuWakeLock() {
-        try {
-            cpuWakeGuard.engage()
-        } catch (e: Exception) {
-            Log.w(TAG, "failed to acquire CPU wake lock: ${e.message}; continuing without it")
-        }
     }
 
     private fun acquireCpuWakeLock() {
