@@ -3,38 +3,45 @@ package io.github.teamclouday.androidMic.domain.service
 /**
  * A set of lazily-created locks that are engaged and released together.
  *
- * Each factory is tried in order. A factory or an individual lock failing to
- * engage never aborts the set: the failure is reported, the half-created
- * handle is released immediately if it may be held, and the locks that did
- * engage stay held. This is what stops a partially acquired Wi-Fi lock set
- * from leaking when the platform refuses the second lock type.
+ * Each factory occupies a fixed slot by index. A factory or an individual
+ * lock failing to engage never aborts the set: the failure is reported,
+ * the half-created handle is released immediately if it may be held, and
+ * the locks that did engage stay held. This is what stops a partially
+ * acquired Wi-Fi lock set from leaking when the platform refuses the
+ * second lock type.
  *
- * On [disengage] every held handle is released. A handle whose release threw
- * stays in the set (and keeps [isHeld] true) instead of being dropped: the
- * next [disengage] retries it, and only a released handle is removed.
+ * [engage] reconciles the slots instead of treating the set as all-or-
+ * nothing: a slot that already holds its lock is skipped, an empty or
+ * released slot is filled. A reconnect after a partial release therefore
+ * re-acquires only the locks that went away, without double-acquiring
+ * the ones still held.
  *
- * The set is engaged once while a connection is up and released once when it
- * tears down; repeated calls are no-ops.
+ * On [disengage] every slot is released. A handle whose release threw
+ * stays in its slot (and keeps [isHeld] true) instead of being dropped:
+ * the next [disengage] retries it, and only a released handle clears the
+ * slot.
  */
 class LockSet(
     private val factories: List<() -> LockHandle>,
     private val onFailure: (Throwable) -> Unit = {},
 ) {
 
-    private val held = mutableListOf<LockHandle>()
+    private val slots = MutableList<LockHandle?>(factories.size) { null }
 
     val isHeld: Boolean
-        @Synchronized get() = held.any { it.isHeld }
+        @Synchronized get() = slots.any { it?.isHeld == true }
 
     @Synchronized
     fun engage() {
-        if (held.isNotEmpty()) return
-        factories.forEach { factory ->
-            var handle: LockHandle? = null
+        factories.forEachIndexed { index, factory ->
+            val existing = slots[index]
+            val alreadyHeld = runCatching { existing?.isHeld == true }.getOrDefault(false)
+            if (alreadyHeld) return@forEachIndexed
+            var handle = existing
             try {
-                handle = factory()
+                if (handle == null) handle = factory()
                 handle.engage()
-                held += handle
+                slots[index] = handle
             } catch (e: Exception) {
                 // A created handle may already hold its platform lock even
                 // though engage() threw; release it before dropping the
@@ -47,15 +54,15 @@ class LockSet(
 
     @Synchronized
     fun disengage() {
-        val stillHeld = mutableListOf<LockHandle>()
-        for (handle in held) {
-            val released = runCatching { handle.disengage() }.isSuccess
-            // A failing release keeps its handle in the set for a retry; the
-            // same applies if the platform still reports the lock held after
-            // a call that returned normally.
-            if (!released || handle.isHeld) stillHeld += handle
+        slots.forEachIndexed { index, handle ->
+            handle ?: return@forEachIndexed
+            val released = runCatching { handle.disengage() }
+                .onFailure { onFailure(it) }
+                .isSuccess
+            // Reading the state must not abort the walk: if it fails, keep
+            // the slot so the next disengage can retry.
+            val stillHeld = runCatching { handle.isHeld }.getOrElse { true }
+            if (released && !stillHeld) slots[index] = null
         }
-        held.clear()
-        held += stillHeld
     }
 }

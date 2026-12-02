@@ -13,7 +13,6 @@ class LockSetTest {
     ) : LockHandle {
         var engageCalls = 0
         var disengageCalls = 0
-        var engages = 0
         var disengages = 0
 
         private var held = false
@@ -25,7 +24,6 @@ class LockSetTest {
             if (held) return
             if (failEngage) throw IllegalStateException("engage refused")
             held = true
-            engages++
         }
 
         override fun disengage() {
@@ -121,6 +119,28 @@ class LockSetTest {
         assertFalse(set.isHeld)
         assertEquals(2, first.disengageCalls)
         assertEquals(1, first.disengages)
+    }
+
+    @Test
+    fun `reconnect after a partial release re-acquires only the missing lock`() {
+        val retained = FakeHandle(failDisengage = true)
+        val released = FakeHandle()
+        val set = LockSet(listOf({ retained }, { released }))
+
+        set.engage()
+        set.disengage()
+
+        // The retained handle keeps its slot; the released handle's slot clears.
+        assertTrue(retained.isHeld)
+        assertFalse(released.isHeld)
+
+        set.engage()
+
+        // The still-held lock is not re-acquired; the missing one is taken again.
+        assertEquals(1, retained.engageCalls)
+        assertTrue(retained.isHeld)
+        assertEquals(2, released.engageCalls)
+        assertTrue(released.isHeld)
     }
 
     @Test

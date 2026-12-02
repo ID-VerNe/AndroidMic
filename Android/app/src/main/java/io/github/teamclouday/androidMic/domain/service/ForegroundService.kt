@@ -557,7 +557,7 @@ class ForegroundService : Service() {
             }
         }
         return LockSet(factories, onFailure = { e ->
-            Log.w(TAG, "failed to acquire Wi-Fi lock: ${e.message}; continuing without it")
+            Log.w(TAG, "failed to update Wi-Fi lock: ${e.message}; continuing without it")
         })
     }
 

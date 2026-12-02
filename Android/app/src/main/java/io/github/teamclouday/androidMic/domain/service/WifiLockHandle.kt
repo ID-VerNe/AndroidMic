@@ -40,8 +40,9 @@ internal class WifiLockHandle(
             acquired.acquire()
         } catch (e: Exception) {
             // A created lock may already hold the platform lock even though
-            // acquire() threw; release it before dropping the reference.
-            if (acquired.isHeld) acquired.release()
+            // acquire() threw; release it before dropping the reference. The
+            // cleanup itself must not mask the original exception.
+            if (acquired.isHeld) runCatching { acquired.release() }
             throw e
         }
         lock = acquired
@@ -54,9 +55,10 @@ internal class WifiLockHandle(
             lock = null
             return
         }
-        // Clear the reference only after release succeeds; a throwing release
-        // leaves it in place so the next disengage can retry the same lock.
         current.release()
-        lock = null
+        // Re-check after a normal return: if the platform still reports the
+        // lock held, keep the reference so the next disengage can retry.
+        val stillHeld = runCatching { current.isHeld }.getOrElse { true }
+        if (!stillHeld) lock = null
     }
 }
