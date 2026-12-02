@@ -115,7 +115,6 @@ class ForegroundService : Service() {
     private var managerAudio: MicAudioManager? = null
     private var managerStream: MicStreamManager? = null
     private var captureGate: CaptureGate? = null
-    private var wifiLocks: List<WifiManager.WifiLock> = emptyList()
 
     /** Partial CPU wake lock held while a stream is up: see [acquireCpuWakeLock]. */
     private var cpuWakeLock: PowerManager.WakeLock? = null
@@ -124,10 +123,13 @@ class ForegroundService : Service() {
         release = ::releaseCpuWakeLock,
     )
     private val wifiLockHandle = object : LockHandle {
-        override val isHeld: Boolean get() = wifiLocks.any { it.isHeld }
-        override fun engage() = acquireWifiLocks()
-        override fun disengage() = releaseWifiLocks()
+        override val isHeld: Boolean get() = wifiLockSet.isHeld
+        override fun engage() = wifiLockSet.engage()
+        override fun disengage() = wifiLockSet.disengage()
     }
+
+    /** Built lazily: the service's Application context exists only after attach. */
+    private val wifiLockSet: LockSet by lazy { createWifiLockSet() }
 
     /**
      * Connection-scoped locks: CPU always, Wi-Fi only on Wi-Fi transports.
@@ -535,9 +537,10 @@ class ForegroundService : Service() {
         captureGate = null
     }
 
-    // wifi power saving holds packets back, sometimes for hundreds of ms
-    private fun acquireWifiLocks() {
-        releaseWifiLocks()
+    // Wi-Fi power saving holds packets back, sometimes for hundreds of ms.
+    // Two lock types are used; a partial failure must keep the acquired one
+    // (and release it later) instead of leaking it, hence LockSet.
+    private fun createWifiLockSet(): LockSet {
         val wifiManager = applicationContext.getSystemService(WIFI_SERVICE) as WifiManager
 
         @Suppress("DEPRECATION")
@@ -546,17 +549,42 @@ class ForegroundService : Service() {
             modes.add(WifiManager.WIFI_MODE_FULL_LOW_LATENCY)
         }
 
-        wifiLocks = modes.map { mode ->
-            wifiManager.createWifiLock(mode, "AndroidMic:stream").apply {
-                setReferenceCounted(false)
-                acquire()
-            }
+        val factories: List<() -> LockHandle> = modes.map { mode ->
+            { WifiLockHandle(wifiManager, mode, "AndroidMic:stream") }
         }
+        return LockSet(factories, onFailure = { e ->
+            Log.w(TAG, "failed to acquire Wi-Fi lock: ${e.message}; continuing without it")
+        })
     }
 
-    private fun releaseWifiLocks() {
-        wifiLocks.forEach { if (it.isHeld) it.release() }
-        wifiLocks = emptyList()
+    /** One platform Wi-Fi lock; idempotent and safe to half-acquire. */
+    private class WifiLockHandle(
+        private val wifiManager: WifiManager,
+        private val mode: Int,
+        private val tag: String,
+    ) : LockHandle {
+        private var lock: WifiManager.WifiLock? = null
+
+        override val isHeld: Boolean get() = lock?.isHeld == true
+
+        override fun engage() {
+            if (lock?.isHeld == true) return
+            val acquired = wifiManager.createWifiLock(mode, tag)
+            acquired.setReferenceCounted(false)
+            try {
+                acquired.acquire()
+            } catch (e: Exception) {
+                if (acquired.isHeld) acquired.release()
+                throw e
+            }
+            lock = acquired
+        }
+
+        override fun disengage() {
+            val current = lock
+            lock = null
+            current?.let { if (it.isHeld) it.release() }
+        }
     }
 
     private fun acquireCpuWakeLock() {
