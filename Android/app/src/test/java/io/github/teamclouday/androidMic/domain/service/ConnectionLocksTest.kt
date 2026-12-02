@@ -10,6 +10,7 @@ class ConnectionLocksTest {
 
     /** LockHandle double counting real transitions; failures are injected. */
     private class FakeLock : LockHandle {
+        var engageCalls = 0
         var engages = 0
         var disengages = 0
         var failEngage = false
@@ -20,6 +21,7 @@ class ConnectionLocksTest {
         override val isHeld: Boolean get() = held
 
         override fun engage() {
+            engageCalls++
             if (held) return
             if (failEngage) throw IllegalStateException("engage refused")
             held = true
@@ -193,5 +195,64 @@ class ConnectionLocksTest {
         assertTrue(ConnectionLocks.usesWifi(Mode.AUTO))
         assertFalse(ConnectionLocks.usesWifi(Mode.USB))
         assertFalse(ConnectionLocks.usesWifi(Mode.ADB))
+    }
+
+    @Test
+    fun `repeated connect on the same transport does not try to re-acquire`() {
+        val f = Fixture()
+
+        f.locks.onConnected(Mode.WIFI)
+        f.locks.onConnected(Mode.WIFI)
+
+        assertEquals(1, f.cpu.engageCalls)
+        assertEquals(1, f.wifi.engageCalls)
+    }
+
+    @Test
+    fun `wifi release failure is reported and the cpu lock is still released`() {
+        val f = Fixture()
+        f.locks.onConnected(Mode.WIFI)
+        f.wifi.failDisengage = true
+
+        f.locks.onDisconnected()
+
+        assertTrue("Wi-Fi lock" in f.failures)
+        assertFalse(f.cpu.isHeld)
+        assertEquals(1, f.cpu.disengages)
+    }
+
+    @Test
+    fun `failure then disconnect then recovery reconnects`() {
+        val f = Fixture()
+        f.cpu.failEngage = true
+
+        f.locks.onConnected(Mode.WIFI)
+        assertFalse(f.cpu.isHeld)
+        assertTrue(f.wifi.isHeld)
+
+        f.locks.onDisconnected()
+        assertFalse(f.wifi.isHeld)
+
+        f.cpu.failEngage = false
+        f.locks.onConnected(Mode.WIFI)
+        assertTrue(f.cpu.isHeld)
+        assertTrue(f.wifi.isHeld)
+    }
+
+    @Test
+    fun `udp and auto run the full wifi lifecycle`() {
+        listOf(Mode.UDP, Mode.AUTO).forEach { mode ->
+            val f = Fixture()
+
+            f.locks.onConnected(mode)
+            assertTrue("$mode cpu", f.cpu.isHeld)
+            assertTrue("$mode wifi", f.wifi.isHeld)
+
+            f.locks.onDisconnected()
+            assertFalse("$mode cpu released", f.cpu.isHeld)
+            assertFalse("$mode wifi released", f.wifi.isHeld)
+            assertEquals(1, f.cpu.disengages)
+            assertEquals(1, f.wifi.disengages)
+        }
     }
 }

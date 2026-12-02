@@ -22,11 +22,16 @@ class ConnectionLocks(
 ) {
 
     private var connected = false
+    private var activeMode: Mode? = null
 
     /** A stream came up on [mode]: take the CPU lock and the matching Wi-Fi locks. */
     @Synchronized
     fun onConnected(mode: Mode) {
+        // Repeated connect on the same transport is a no-op; a different
+        // transport while connected must re-evaluate the Wi-Fi locks.
+        if (connected && activeMode == mode) return
         connected = true
+        activeMode = mode
         engage(CPU_LOCK, cpu)
         if (usesWifi(mode)) {
             engage(WIFI_LOCK, wifi)
@@ -40,6 +45,7 @@ class ConnectionLocks(
     fun onDisconnected() {
         if (!connected) return
         connected = false
+        activeMode = null
         release(CPU_LOCK, cpu)
         release(WIFI_LOCK, wifi)
     }
