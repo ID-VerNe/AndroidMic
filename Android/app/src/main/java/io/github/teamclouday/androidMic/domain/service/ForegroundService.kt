@@ -571,13 +571,22 @@ class ForegroundService : Service() {
             "AndroidMic:stream"
         )
         lock.setReferenceCounted(false)
-        lock.acquire()
+        try {
+            lock.acquire()
+        } catch (e: Exception) {
+            // Don't leave a held lock behind when the bookkeeping below never runs.
+            if (lock.isHeld) lock.release()
+            throw e
+        }
         cpuWakeLock = lock
     }
 
     private fun releaseCpuWakeLock() {
-        cpuWakeLock?.let { if (it.isHeld) it.release() }
+        // Clear the field first: even if the platform release throws, this
+        // service must not keep a stale reference to a lock it no longer owns.
+        val lock = cpuWakeLock
         cpuWakeLock = null
+        lock?.let { if (it.isHeld) it.release() }
     }
 
 
