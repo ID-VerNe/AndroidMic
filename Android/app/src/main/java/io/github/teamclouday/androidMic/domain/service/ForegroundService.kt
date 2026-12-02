@@ -14,6 +14,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.Message
 import android.os.Messenger
+import android.os.PowerManager
 import android.os.Process
 import android.util.Log
 import androidx.core.content.ContextCompat
@@ -115,6 +116,13 @@ class ForegroundService : Service() {
     private var managerStream: MicStreamManager? = null
     private var captureGate: CaptureGate? = null
     private var wifiLocks: List<WifiManager.WifiLock> = emptyList()
+
+    /** Partial CPU wake lock held while a stream is up: see [acquireCpuWakeLock]. */
+    private var cpuWakeLock: PowerManager.WakeLock? = null
+    private val cpuWakeGuard = StreamWakeLock(
+        acquire = ::acquireCpuWakeLock,
+        release = ::releaseCpuWakeLock,
+    )
 
 
     private val states = ServiceStates()
@@ -353,6 +361,7 @@ class ForegroundService : Service() {
         managerAudio?.shutdown()
         managerAudio = null
         releaseWifiLocks()
+        cpuWakeGuard.disengage()
         managerStream?.shutdown()
         managerStream = null
         serviceLooper.quitSafely()
@@ -465,6 +474,13 @@ class ForegroundService : Service() {
         if (msg.mode == Mode.WIFI || msg.mode == Mode.UDP || msg.mode == Mode.AUTO) {
             acquireWifiLocks()
         }
+        // On-demand capture sleeps the mic between demands. Without this the
+        // CPU suspends too, the capture loop's 100 ms gate poll stops firing on
+        // time and the next CaptureControl can take 1-2 s to reach
+        // startRecording() (issue #56). Legacy always-on streaming was kept
+        // awake by AudioFlinger's own AudioIn lock; hold one ourselves while a
+        // stream is up so on-demand gets the same responsiveness.
+        engageCpuWakeLock()
         Log.d(TAG, "startStream [connected]")
 
         reply(
@@ -505,6 +521,7 @@ class ForegroundService : Service() {
         managerStream = null
         states.isStreamStarted = false
         releaseWifiLocks()
+        cpuWakeGuard.disengage()
         captureGate?.reset()
         captureGate = null
     }
@@ -531,6 +548,45 @@ class ForegroundService : Service() {
     private fun releaseWifiLocks() {
         wifiLocks.forEach { if (it.isHeld) it.release() }
         wifiLocks = emptyList()
+    }
+
+    /**
+     * Take the connection-scoped partial CPU wake lock.
+     *
+     * Failure is non-fatal: a device that rejects the wake lock (vendor policy)
+     * must still stream, just with the previous wake-up latency.
+     */
+    private fun engageCpuWakeLock() {
+        try {
+            cpuWakeGuard.engage()
+        } catch (e: Exception) {
+            Log.w(TAG, "failed to acquire CPU wake lock: ${e.message}; continuing without it")
+        }
+    }
+
+    private fun acquireCpuWakeLock() {
+        val powerManager = getSystemService(POWER_SERVICE) as PowerManager
+        val lock = powerManager.newWakeLock(
+            PowerManager.PARTIAL_WAKE_LOCK,
+            "AndroidMic:stream"
+        )
+        lock.setReferenceCounted(false)
+        try {
+            lock.acquire()
+        } catch (e: Exception) {
+            // Don't leave a held lock behind when the bookkeeping below never runs.
+            if (lock.isHeld) lock.release()
+            throw e
+        }
+        cpuWakeLock = lock
+    }
+
+    private fun releaseCpuWakeLock() {
+        // Clear the field first: even if the platform release throws, this
+        // service must not keep a stale reference to a lock it no longer owns.
+        val lock = cpuWakeLock
+        cpuWakeLock = null
+        lock?.let { if (it.isHeld) it.release() }
     }
 
 
