@@ -195,16 +195,17 @@ impl Debug for StreamerCommand {
 }
 
 /// Streamer -> App
-/// 一台可参与混音的在线手机。只有身份已知、声明了时间戳能力的会话才会出现在
-/// `StreamerMsg::MixDevices` 里。
+/// 一台可参与混音的在线手机，或用户已勾选但当前不在线的占位项。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MixDevice {
     pub client_id: String,
     pub name: String,
-    /// `usb` / `lan`。
+    /// `usb` / `lan`；离线占位项为空。
     pub transport_hint: String,
     /// 当前是否已挂到混音 lane。
     pub in_mix: bool,
+    /// 是否在线；`false` 表示已勾选但当前不可用（仍可取消勾选）。
+    pub online: bool,
 }
 
 #[derive(Debug, Clone)]

@@ -523,6 +523,8 @@ pub fn settings_window(app: &AppState) -> Element<'_, ConfigMsg> {
                         }
                         for device in &app.mix_devices {
                             let selected = config.mix_clients.contains(&device.client_id);
+                            // 自动模式下没有显式勾选，但正在混音的设备也要能调音量。
+                            let controllable = selected || device.in_mix;
                             let toggle_id = device.client_id.clone();
                             let mut device_row = row()
                                 .width(Length::Fill)
@@ -534,38 +536,46 @@ pub fn settings_window(app: &AppState) -> Element<'_, ConfigMsg> {
                                         selected: checked,
                                     },
                                 ))
-                                .push(text::caption(if device.transport_hint == "usb" {
+                                .push(text::caption(if !device.online {
+                                    fl!("mix_device_offline")
+                                } else if device.transport_hint == "usb" {
                                     fl!("path_usb")
                                 } else {
                                     "Wi-Fi".to_string()
                                 }));
-                            if selected {
+                            if controllable {
                                 let gain = config
                                     .mix_gains
                                     .get(&device.client_id)
                                     .copied()
                                     .unwrap_or(1.0);
                                 let gain_id = device.client_id.clone();
+                                let commit_id = device.client_id.clone();
                                 let muted = config.mix_mutes.contains(&device.client_id);
                                 let mute_id = device.client_id.clone();
-                                device_row = device_row
-                                    .push(
-                                        widget::slider(0.0..=2.0, gain, move |value| {
-                                            ConfigMsg::MixGain {
-                                                client_id: gain_id.clone(),
-                                                gain: value,
-                                            }
-                                        })
-                                        .step(0.05f32)
-                                        .width(Length::Fill),
-                                    )
-                                    .push(text(format!("{:3.0}%", gain * 100.0)))
-                                    .push(checkbox(fl!("mix_mute"), muted).on_toggle(
-                                        move |checked| ConfigMsg::MixMuteToggle {
-                                            client_id: mute_id.clone(),
-                                            muted: checked,
-                                        },
-                                    ));
+                                device_row =
+                                    device_row
+                                        .push(
+                                            widget::slider(0.0..=2.0, gain, move |value| {
+                                                ConfigMsg::MixGain {
+                                                    client_id: gain_id.clone(),
+                                                    gain: value,
+                                                }
+                                            })
+                                            .step(0.05f32)
+                                            .width(Length::Fill)
+                                            .on_release(ConfigMsg::MixGainCommit {
+                                                client_id: commit_id,
+                                                gain,
+                                            }),
+                                        )
+                                        .push(text(format!("{:3.0}%", gain * 100.0)))
+                                        .push(checkbox(fl!("mix_mute"), muted).on_toggle(
+                                            move |checked| ConfigMsg::MixMuteToggle {
+                                                client_id: mute_id.clone(),
+                                                muted: checked,
+                                            },
+                                        ));
                             }
                             devices = devices.push(device_row);
                         }

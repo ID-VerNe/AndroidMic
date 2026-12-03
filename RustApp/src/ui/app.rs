@@ -522,6 +522,8 @@ impl AppState {
         self.audio_wave.clear();
         self.capture_link = CaptureLinkStatus::Inactive;
         self.capture_cmd_sent = None;
+        // 旧 streamer 的设备列表已经失效，新 streamer 可能不再上报空列表。
+        self.mix_devices.clear();
         self.sync_tray();
     }
 
@@ -684,6 +686,7 @@ impl AppState {
         // The next session starts on a fresh streamer; `connect()` resets this
         // as well, keep both paths identical.
         self.capture_cmd_sent = None;
+        self.mix_devices.clear();
 
         self.sync_tray();
 
@@ -1072,6 +1075,7 @@ impl Application for AppState {
                     self.live_client = None;
                     self.audio_stream = None;
                     self.audio_wave.clear();
+                    self.mix_devices.clear();
                     self.sync_tray();
                     return self.add_log(&e);
                 }
@@ -1401,10 +1405,16 @@ impl Application for AppState {
                     self.send_mix_settings();
                 }
                 ConfigMsg::MixGain { client_id, gain } => {
-                    self.config.update(|c| {
+                    // 拖动期间只改内存并即时下发，避免每次滑杆事件都序列化写盘。
+                    self.config.update_without_write(|c| {
                         c.mix_gains.insert(client_id, gain);
                     });
                     self.send_mix_settings();
+                }
+                ConfigMsg::MixGainCommit { client_id, gain } => {
+                    self.config.update(|c| {
+                        c.mix_gains.insert(client_id, gain);
+                    });
                 }
                 ConfigMsg::MixMuteToggle { client_id, muted } => {
                     self.config.update(|c| {

@@ -121,8 +121,13 @@ pub enum ConfigMsg {
         client_id: String,
         selected: bool,
     },
-    /// 调整一路混音增益。
+    /// 调整一路混音增益（拖动中，只更新内存不落盘）。
     MixGain {
+        client_id: String,
+        gain: f32,
+    },
+    /// 松手后把最终增益写入配置。
+    MixGainCommit {
         client_id: String,
         gain: f32,
     },
