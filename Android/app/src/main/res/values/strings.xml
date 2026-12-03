@@ -81,4 +81,20 @@
     <string name="mute">Mute</string>
     <string name="unmute">Unmute</string>
 
+    <!--
+    Updates
+    -->
+    <string name="update_check_title">Check for updates</string>
+    <string name="update_idle">Not checked yet</string>
+    <string name="update_checking">Checking for updates…</string>
+    <string name="update_up_to_date">You are on the latest version</string>
+    <string name="update_available">Version %1$s available, tap to download</string>
+    <string name="update_downloading">Downloading %1$s…</string>
+    <string name="update_ready">Version %1$s downloaded, tap to install</string>
+    <string name="update_failed">Check failed, tap to retry</string>
+    <string name="update_unsupported">Development builds do not update from releases</string>
+    <string name="update_check_failed">Update check failed</string>
+    <string name="update_download_failed">Update download failed</string>
+    <string name="update_install_failed">Unable to open the installer</string>
+
 </resources>

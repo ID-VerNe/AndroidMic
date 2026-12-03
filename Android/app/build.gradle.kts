@@ -6,6 +6,10 @@ plugins {
     alias(libs.plugins.google.protobuf)
 }
 
+// 发布工作流用 Cargo.toml 的版本注入，保证 APK、tag、latest.json 一致。
+val appVersionName: String = providers.gradleProperty("appVersionName").orNull ?: "2.2.13"
+val appVersionCode: Int = providers.gradleProperty("appVersionCode").orNull?.toIntOrNull() ?: 29
+
 android {
     namespace = "io.github.teamclouday.androidMic"
 
@@ -16,8 +20,8 @@ android {
         applicationId = "io.github.teamclouday.AndroidMic"
         minSdk = 23
         targetSdk = 37
-        versionCode = 29
-        versionName = "2.2.13"
+        versionCode = appVersionCode
+        versionName = appVersionName
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         vectorDrawables.useSupportLibrary = true
@@ -146,6 +150,8 @@ dependencies {
 
     // unit test
     testImplementation(libs.test.junit.ktx)
+    // 让 JVM 单测使用真实的 org.json 实现，而不是 android.jar 的桩
+    testImplementation(libs.json)
 
     // integration test
     androidTestImplementation(composeBom)
