@@ -1,4 +1,4 @@
-use std::{fmt::Display, net::IpAddr};
+use std::{fmt::Display, net::IpAddr, path::PathBuf};
 
 use super::app::AudioDevice;
 use super::tray::SystemTrayMsg;
@@ -10,6 +10,7 @@ use crate::{
     fl,
     on_demand::WatcherUpdate,
     streamer::StreamerMsg,
+    update::UpdateCheck,
 };
 use cosmic::iced::window;
 
@@ -78,6 +79,8 @@ pub enum AppMsg {
     LinkClicked(String),
     SystemTray(SystemTrayMsg),
     OnDemand(WatcherUpdate),
+    /// 启动延迟 / 每 24 小时的静默更新检查。
+    ScheduledUpdateCheck,
     Exit,
 }
 
@@ -118,6 +121,11 @@ pub enum ConfigMsg {
     TargetLanApply,
     RefreshTargetDevices,
     TargetDevices(Vec<TargetChoice>),
+    CheckUpdate,
+    DownloadUpdate,
+    InstallUpdate,
+    UpdateCheckDone(Result<Option<UpdateCheck>, String>),
+    UpdateDownloadDone(Result<PathBuf, String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Copy)]

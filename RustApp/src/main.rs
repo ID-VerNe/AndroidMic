@@ -36,6 +36,13 @@ impl Write for DualWriter {
 }
 
 fn main() {
+    // 更新 helper 必须在单实例锁、日志初始化之前处理：此时主进程可能
+    // 还在退出过程中持有锁和日志文件。
+    #[cfg(target_os = "windows")]
+    if let Some(code) = android_mic::update::updater::run_helper_from_args() {
+        std::process::exit(code);
+    }
+
     let _ = fix_path_env::fix();
     utils::setup_wgpu();
 

@@ -24,6 +24,7 @@ use crate::{
     },
     fl,
     ui::message::{ConfigMsg, MenuMsg},
+    update::UpdatePhase,
     utils::APP,
     widget_icon_button, widget_icon_handle,
 };
@@ -712,9 +713,78 @@ pub fn settings_window(app: &AppState) -> Element<'_, ConfigMsg> {
                     .add(widget::settings::item::builder(fl!("about")).control(
                         button::text(fl!("about_open")).on_press(ConfigMsg::ToggleAboutWindow),
                     )),
-            ),
+            )
+            .push_maybe(cfg!(target_os = "windows").then(|| update_section(app))),
     )
     .into()
+}
+
+/// Windows 自动更新：当前版本、上次检查、状态和操作按钮。
+fn update_section(app: &AppState) -> Element<'static, ConfigMsg> {
+    let update = &app.update;
+
+    let (status, action) = match &update.phase {
+        UpdatePhase::Idle => (fl!("update_idle"), None),
+        UpdatePhase::Checking => (fl!("update_checking"), None),
+        UpdatePhase::UpToDate => (fl!("update_up_to_date"), None),
+        UpdatePhase::Available(check) => (
+            fl!("update_available", version = check.version.to_string()),
+            Some((fl!("update_download"), ConfigMsg::DownloadUpdate)),
+        ),
+        UpdatePhase::Downloading(check) => (
+            fl!("update_downloading", version = check.version.to_string()),
+            None,
+        ),
+        UpdatePhase::Ready { version, .. } => (
+            fl!("update_ready", version = version.as_str()),
+            Some((fl!("update_install"), ConfigMsg::InstallUpdate)),
+        ),
+        UpdatePhase::Failed { .. } => (fl!("update_failed"), None),
+    };
+
+    let last_checked = match update.last_checked {
+        Some(time) => fl!(
+            "update_last_checked",
+            time = time.format("%Y-%m-%d %H:%M").to_string()
+        ),
+        None => fl!("update_never_checked"),
+    };
+
+    let check_button = if update.can_check() {
+        button::text(fl!("update_check")).on_press(ConfigMsg::CheckUpdate)
+    } else {
+        button::text(fl!("update_check"))
+    };
+
+    let mut actions = row()
+        .align_y(Vertical::Center)
+        .spacing(10)
+        .push(check_button)
+        .push(horizontal_space());
+    if let Some((label, message)) = action {
+        actions = actions.push(button::text(label).on_press(message));
+    }
+
+    let mut section = settings::section()
+        .title(fl!("title_updates"))
+        .add(text(fl!(
+            "update_current_version",
+            version = update.current_version.as_str()
+        )))
+        .add(text(status))
+        .add(text::caption(last_checked));
+
+    if let UpdatePhase::Failed { message } = &update.phase {
+        section = section.add(text::caption(message.clone()));
+    }
+
+    section
+        .add(actions)
+        .add_maybe(
+            matches!(&update.phase, UpdatePhase::Ready { .. })
+                .then(|| text::caption(fl!("update_restart_note"))),
+        )
+        .into()
 }
 
 static ABOUT: LazyLock<About> = LazyLock::new(|| {
