@@ -29,8 +29,30 @@ mod usb_streamer;
 use crate::streamer::usb_streamer::UsbStreamer;
 
 pub use message::AudioPacketMessage;
+
+/// 设置页“目标手机”列表：可用的 adb 设备（serial + model）。
+#[cfg(feature = "adb")]
+pub async fn probe_adb_targets() -> Vec<(String, String)> {
+    adb_streamer::probe_devices()
+        .await
+        .map(|devices| {
+            devices
+                .into_iter()
+                .filter(|device| {
+                    matches!(
+                        device.kind,
+                        adb_streamer::DeviceKind::Wired
+                            | adb_streamer::DeviceKind::Wireless
+                            | adb_streamer::DeviceKind::Emulator
+                    )
+                })
+                .map(|device| (device.serial, device.model.unwrap_or_default()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
 pub use streamer_runner::{
-    CaptureLinkStatus, ConnectOption, StreamerCommand, StreamerMsg, TransportPath, sub,
+    CaptureLinkStatus, ClientInfo, ConnectOption, StreamerCommand, StreamerMsg, TransportPath, sub,
 };
 
 use crate::{
@@ -216,10 +238,7 @@ mod transport_isolation_tests {
                 "set_capture_demand",
                 "set_capture_degraded",
             ] {
-                assert!(
-                    !text.contains(banned),
-                    "{name} must not reference {banned}"
-                );
+                assert!(!text.contains(banned), "{name} must not reference {banned}");
             }
         }
     }

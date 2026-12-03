@@ -64,6 +64,7 @@
     <string name="unprocessed_not_supported">Unprocessed audio source is not supported on this device, using voice recognition instead</string>
 
     <string name="device_disconnected">Device disconnected</string>
+    <string name="pc_rejected_other_phone">PC is locked to another phone</string>
     <string name="recording_stopped">Recording stopped</string>
 
     <!--

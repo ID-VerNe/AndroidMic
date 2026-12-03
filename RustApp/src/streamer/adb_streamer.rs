@@ -6,7 +6,7 @@ use tokio::process::Command;
 use tokio::task::JoinHandle;
 
 use crate::{
-    config::{ConnectionMode, TcpKeepaliveConfig},
+    config::{ConnectionMode, ConnectionTargetConfig, TcpKeepaliveConfig},
     streamer::{StreamerMsg, tcp_streamer},
 };
 
@@ -21,6 +21,8 @@ pub struct AdbStreamer {
     /// polls `adb devices` for the lifetime of this streamer, so a device
     /// attached after startup gets its reverse proxy without another Connect
     device_watch: JoinHandle<()>,
+    /// 手动 ADB 模式的目标锁定；为空时保持旧行为（所有设备）。
+    target: ConnectionTargetConfig,
 }
 
 /// how often the device watcher runs `adb devices`
@@ -71,6 +73,8 @@ pub(crate) enum DeviceKind {
 pub(crate) struct AdbDevice {
     pub serial: String,
     pub kind: DeviceKind,
+    /// `adb devices -l` 的 `model:` 字段，供设置页显示可读名称。
+    pub model: Option<String>,
 }
 
 /// A serial is wired when it carries no `host:port` suffix and is not an
@@ -99,10 +103,14 @@ pub(crate) fn classify_devices(output: &str) -> Vec<AdbDevice> {
                 "unauthorized" => DeviceKind::Unauthorized,
                 _ => DeviceKind::Unusable,
             };
+            let model = parts
+                .find_map(|part| part.strip_prefix("model:"))
+                .map(str::to_string);
 
             Some(AdbDevice {
                 serial: serial.to_string(),
                 kind,
+                model,
             })
         })
         .collect()
@@ -153,10 +161,7 @@ pub(crate) async fn get_wired_devices() -> Result<Vec<String>, ConnectError> {
 
 /// Whether the reverse tunnel of `serial` is still alive. `adb kill-server`, an
 /// adb server restart or a replug can drop it while the device stays attached.
-pub(crate) async fn reverse_mapping_present(
-    serial: &str,
-    port: u16,
-) -> Result<bool, ConnectError> {
+pub(crate) async fn reverse_mapping_present(serial: &str, port: u16) -> Result<bool, ConnectError> {
     let mut cmd = Command::new("adb");
     cmd.arg("-s").arg(serial).arg("reverse").arg("--list");
 
@@ -204,16 +209,16 @@ pub(crate) async fn exec_cmd_full(mut cmd: Command) -> Result<CmdOutput, Connect
     // before any adb server existed), where the Auto watcher then never polled
     // again and the phone stayed on Wi-Fi. Bound the call so a cold start costs
     // one tick instead of the whole session.
-    let output =
-        match tokio::time::timeout(ADB_CALL_TIMEOUT, cmd.kill_on_drop(true).output()).await {
-            Ok(result) => result.map_err(ConnectError::CommandFailed)?,
-            Err(_) => {
-                // Bring the daemon up detached so the retry talks to a live
-                // server instead of spawning another one behind our pipes.
-                start_adb_server().await;
-                return Err(ConnectError::AdbTimeout(ADB_CALL_TIMEOUT));
-            }
-        };
+    let output = match tokio::time::timeout(ADB_CALL_TIMEOUT, cmd.kill_on_drop(true).output()).await
+    {
+        Ok(result) => result.map_err(ConnectError::CommandFailed)?,
+        Err(_) => {
+            // Bring the daemon up detached so the retry talks to a live
+            // server instead of spawning another one behind our pipes.
+            start_adb_server().await;
+            return Err(ConnectError::AdbTimeout(ADB_CALL_TIMEOUT));
+        }
+    };
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -290,12 +295,18 @@ async fn recreate_reverse_proxies(devices: &[String], port: u16) -> Result<(), C
 
 /// Rebuild the reverse proxy with a few bounded retries. A `adb kill-server`
 /// or a replug can remove the tunnel while the local TCP listener stays alive.
-async fn rebuild_reverse_proxies(port: u16) -> Result<(), ConnectError> {
+async fn rebuild_reverse_proxies(
+    port: u16,
+    target: &ConnectionTargetConfig,
+) -> Result<(), ConnectError> {
     let mut last_error = None;
 
     for attempt in 0..ADB_REVERSE_ATTEMPTS {
         let result = match get_connected_devices().await {
-            Ok(devices) => recreate_reverse_proxies(&devices, port).await,
+            Ok(devices) => {
+                let devices = target.adb_serials_to_tunnel(&devices);
+                recreate_reverse_proxies(&devices, port).await
+            }
             Err(e) => Err(e),
         };
 
@@ -440,7 +451,11 @@ pub(crate) async fn wake_android_app(
 
 /// Poll `adb devices` for the lifetime of the streamer. The watcher is a
 /// separate task so it never cancels the TCP accept/handshake path.
-fn spawn_device_watch(port: u16, initially_present: bool) -> JoinHandle<()> {
+fn spawn_device_watch(
+    port: u16,
+    initially_present: bool,
+    target: ConnectionTargetConfig,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut present = initially_present;
 
@@ -448,7 +463,7 @@ fn spawn_device_watch(port: u16, initially_present: bool) -> JoinHandle<()> {
             tokio::time::sleep(DEVICE_POLL_INTERVAL).await;
 
             let devices = match get_connected_devices().await {
-                Ok(devices) => devices,
+                Ok(devices) => target.adb_serials_to_tunnel(&devices),
                 Err(e) => {
                     warn!("adb device poll failed: {e}");
                     continue;
@@ -484,22 +499,29 @@ pub async fn new(
     stream_config: AudioStream,
     keepalive: TcpKeepaliveConfig,
     on_demand_enabled: bool,
+    target: ConnectionTargetConfig,
 ) -> Result<AdbStreamer, ConnectError> {
+    let tunnel_serial = std::sync::Arc::new(std::sync::Mutex::new(None));
     let tcp_streamer = tcp_streamer::new(
         "127.0.0.1".parse().unwrap(),
         port,
         stream_config,
         keepalive,
         on_demand_enabled,
+        target.clone(),
+        tunnel_serial.clone(),
     )
     .await?;
     let port = tcp_streamer.port;
 
-    let devices = get_connected_devices().await?;
+    let devices = target.adb_serials_to_tunnel(&get_connected_devices().await?);
     let present = !devices.is_empty();
 
     if present {
         recreate_reverse_proxies(&devices, port).await?;
+        if let Ok(mut hint) = tunnel_serial.lock() {
+            *hint = (devices.len() == 1).then(|| devices[0].clone());
+        }
         let mut note = None;
         for device_id in &devices {
             // explicit ADB mode used to wake on every Connect; keep the
@@ -507,14 +529,15 @@ pub async fn new(
             wake_if_due(device_id, None, port, &mut note).await;
         }
     } else {
-        info!("no adb device at startup, waiting for one on port {port}");
+        info!("no matching adb device at startup, waiting for one on port {port}");
     }
 
-    let device_watch = spawn_device_watch(port, present);
+    let device_watch = spawn_device_watch(port, present, target.clone());
 
     let streamer = AdbStreamer {
         tcp_streamer,
         device_watch,
+        target,
     };
     Ok(streamer)
 }
@@ -530,7 +553,7 @@ impl StreamerTrait for AdbStreamer {
             // there is nothing to rebuild yet, so keep the `Listening` message
             // and let a later Connect (or the device watcher) restore the tunnel
             // instead of turning the drop into a streamer error.
-            if let Err(e) = rebuild_reverse_proxies(self.tcp_streamer.port).await {
+            if let Err(e) = rebuild_reverse_proxies(self.tcp_streamer.port, &self.target).await {
                 warn!("can't rebuild adb reverse proxy after the connection dropped: {e}");
             }
         }
@@ -538,11 +561,18 @@ impl StreamerTrait for AdbStreamer {
         // ADB mode always rides the tunnel, so the live path is wired even
         // though the socket peer is loopback.
         Ok(msg.map(|msg| match msg {
-            StreamerMsg::Connected { ip, port, mode, .. } => StreamerMsg::Connected {
+            StreamerMsg::Connected {
+                ip,
+                port,
+                mode,
+                client,
+                ..
+            } => StreamerMsg::Connected {
                 ip,
                 port,
                 mode,
                 path: Some(TransportPath::Wired),
+                client,
             },
             other => other,
         }))
@@ -575,6 +605,7 @@ impl StreamerTrait for AdbStreamer {
                 port: None,
                 mode: ConnectionMode::Adb,
                 path: Some(TransportPath::Wired),
+                client: None,
             },
         }
     }
@@ -664,7 +695,10 @@ emulator-5554          device product:sdk_gphone64_x86_64 model:sdk_gphone64_x86
     #[test]
     fn offline_device_is_unusable() {
         let output = "List of devices attached\n9e779dea               offline transport_id:4\n";
-        assert_eq!(kinds(output), vec![("9e779dea".into(), DeviceKind::Unusable)]);
+        assert_eq!(
+            kinds(output),
+            vec![("9e779dea".into(), DeviceKind::Unusable)]
+        );
     }
 
     #[test]

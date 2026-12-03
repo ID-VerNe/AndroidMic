@@ -32,10 +32,35 @@ message CaptureHello {
 
 message CaptureControl { bool enabled = 1; }
 
+// 手机身份：PC 发 IdentityRequest 后，手机在握手完成的连接上回复一次。
+// 旧手机不认这个字段，会按未知 oneof 忽略；旧 PC 也不会发这个请求。
+message ClientHello {
+  string client_id = 1;      // 手机首次生成并持久化的 UUID
+  string name = 2;           // 用户可读名称（Build.MODEL）
+  string model = 3;
+  string transport_hint = 4; // usb / lan
+  uint32 protocol_version = 5;
+}
+
+enum RejectReason {
+  REJECT_REASON_UNSPECIFIED = 0;
+  NOT_TARGET = 1; // PC 已锁定其他手机
+  BUSY = 2;
+  VERSION = 3;
+}
+
+message CaptureReject { RejectReason reason = 1; }
+
+// 不依赖 on-demand 开关的身份请求：旧手机会忽略未知 oneof。
+message IdentityRequest {}
+
 message CaptureEnvelope {
   oneof payload {
     CaptureHello hello = 1;
     CaptureControl control = 2;
+    ClientHello client_hello = 3;
+    CaptureReject reject = 4;
+    IdentityRequest identity_request = 5;
   }
 }
 

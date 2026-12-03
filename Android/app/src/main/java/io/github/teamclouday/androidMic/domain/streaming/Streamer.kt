@@ -23,6 +23,9 @@ interface CaptureListener {
      * unlinked always-on state. Not called for an explicit disconnect.
      */
     fun onCaptureChannelClosed() {}
+
+    /** PC 明确拒绝本机（通常是已锁定其他手机）。默认忽略。 */
+    fun onCaptureRejected(reason: Int) {}
 }
 
 interface Streamer {

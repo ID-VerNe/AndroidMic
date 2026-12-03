@@ -31,6 +31,7 @@ import io.github.teamclouday.androidMic.domain.streaming.MicStreamManager
 import io.github.teamclouday.androidMic.ui.MainActivity
 import io.github.teamclouday.androidMic.utils.Either
 import io.github.teamclouday.androidMic.utils.ignore
+import java.util.UUID
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -419,8 +420,15 @@ class ForegroundService : Service() {
         Log.d(TAG, "startStream [start]")
 
         try {
-            managerStream =
-                MicStreamManager(applicationContext, scope, msg.mode!!, msg.ip, msg.port)
+            managerStream = MicStreamManager(
+                applicationContext,
+                scope,
+                msg.mode!!,
+                msg.ip,
+                msg.port,
+                ensureClientId(),
+                Build.MODEL,
+            )
         } catch (e: IllegalArgumentException) {
             Log.d(TAG, "start stream with mode ${msg.mode!!.name} failed:\n${e.message}")
 
@@ -472,6 +480,18 @@ class ForegroundService : Service() {
             override fun onCaptureChannelClosed() {
                 // control channel broke unexpectedly: fail open back to always-on
                 gate.reset()
+            }
+
+            override fun onCaptureRejected(reason: Int) {
+                Log.w(TAG, "PC rejected this phone (reason=$reason)")
+                val msg = applicationContext.getString(R.string.pc_rejected_other_phone)
+                // 先让界面看到原因，再走正常的停止流程（会追加“已断开”）。
+                reply(
+                    uiMessenger,
+                    ResponseData(msg = msg, isConnected = false, isMuted = states.isMuted)
+                )
+                showMessage(msg)
+                serviceHandler.post { stopStream(null) }
             }
         })
 
@@ -526,6 +546,18 @@ class ForegroundService : Service() {
         if (!isBind) {
             stopService()
         }
+    }
+
+    /** 首次生成并持久化手机 UUID，之后所有连接复用同一个身份。 */
+    private fun ensureClientId(): String {
+        val prefs = AndroidMicApp.appModule.appPreferences
+        val existing = prefs.clientId.getBlocking()
+        if (existing.isNotBlank()) return existing
+
+        val id = UUID.randomUUID().toString()
+        runBlocking { prefs.clientId.update(id) }
+        Log.i(TAG, "generated client id $id")
+        return id
     }
 
     private fun shutdownStream() {

@@ -202,6 +202,7 @@ impl StreamerTrait for UsbStreamer {
                 port: None,
                 mode: ConnectionMode::Usb,
                 path: Some(TransportPath::Wired),
+                client: None,
             }
         }
     }
@@ -277,6 +278,7 @@ impl StreamerTrait for UsbStreamer {
                                             port: None,
                                             mode: ConnectionMode::Usb,
                                             path: Some(TransportPath::Wired),
+                                            client: None,
                                         }))
                                     } else {
                                         Ok(message)

@@ -1,4 +1,4 @@
-use std::{fmt::Display, net::IpAddr, time::Duration};
+use std::{fmt::Display, net::IpAddr, str::FromStr, time::Duration};
 
 use clap::Parser;
 use light_enum::Values;
@@ -48,6 +48,241 @@ pub struct Config {
     /// the section's defaults via `#[serde(default)]`.
     #[serde(default)]
     pub on_demand_capture: OnDemandCaptureConfig,
+
+    /// 目标手机锁定。空列表保持现有的“任意手机”行为。
+    #[serde(default)]
+    pub connection_target: ConnectionTargetConfig,
+}
+
+/// 连接目标配置。
+///
+/// `preferred` 是有序候选，支持三种写法：
+/// - `adb:<serial>`：USB 调试序列号
+/// - `lan:<ip>`：局域网地址
+/// - `id:<uuid>`：手机持久化的 client_id（USB / LAN 均可匹配）
+///
+/// 旧配置没有这个段时，`preferred` 为空、`fallback_any = true`，行为与之前的
+/// “谁先连上谁用”完全一致。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConnectionTargetConfig {
+    pub preferred: Vec<String>,
+    /// 目标都不在线时，是否允许其他手机接入。
+    pub fallback_any: bool,
+    /// 最近连接过的 LAN 客户端地址，供 UI 选择目标，不参与匹配优先级。
+    pub recent_lan: Vec<IpAddr>,
+}
+
+impl Default for ConnectionTargetConfig {
+    fn default() -> Self {
+        Self {
+            preferred: Vec::new(),
+            fallback_any: true,
+            recent_lan: Vec::new(),
+        }
+    }
+}
+
+impl ConnectionTargetConfig {
+    pub fn is_empty(&self) -> bool {
+        self.preferred.is_empty()
+    }
+
+    /// 解析后的候选列表；无法解析的条目被忽略，避免手改 TOML 让整个配置失效。
+    pub fn specs(&self) -> Vec<TargetSpec> {
+        self.preferred
+            .iter()
+            .filter_map(|raw| raw.parse().ok())
+            .collect()
+    }
+
+    /// 是否需要为有线设备建立 tunnel。只有显式写了 `adb:` 目标才建；
+    /// 只锁定 LAN / client_id 时，插拔 USB 不得影响正在工作的 LAN 流。
+    pub fn wants_wired_tunnel(&self) -> bool {
+        self.is_empty()
+            || self
+                .specs()
+                .iter()
+                .any(|spec| matches!(spec, TargetSpec::Adb(_)))
+    }
+
+    /// 在给定候选里挑出应建立 tunnel 的 serial。返回 `None` 表示不建任何 tunnel。
+    pub fn wired_tunnel_candidates(&self, wired: &[String]) -> Option<Vec<String>> {
+        if wired.is_empty() {
+            return None;
+        }
+        if self.is_empty() {
+            return Some(vec![wired[0].clone()]);
+        }
+        if !self.wants_wired_tunnel() {
+            return None;
+        }
+
+        let specs = self.specs();
+        let adb_specs: Vec<&str> = specs
+            .iter()
+            .filter_map(|spec| match spec {
+                TargetSpec::Adb(serial) => Some(serial.as_str()),
+                _ => None,
+            })
+            .collect();
+        let matched: Vec<String> = wired
+            .iter()
+            .filter(|serial| adb_specs.iter().any(|spec| spec == serial))
+            .cloned()
+            .collect();
+        if !matched.is_empty() {
+            return Some(matched);
+        }
+
+        // 目标有线手机不在线：只有 fallback 允许时才占用第一台有线设备。
+        self.fallback_any.then(|| vec![wired[0].clone()])
+    }
+
+    /// 手动 ADB 模式下要建立 tunnel 的 serial 列表。
+    ///
+    /// - 未配置目标：所有设备（保持旧行为）
+    /// - 配了 `adb:`：只保留命中的 serial
+    /// - 只配了 `id:`：无法预知 serial，全部建 tunnel，交给 ClientHello 过滤
+    /// - 只配了 `lan:`：手动 ADB 与目标不匹配，不建 tunnel
+    pub fn adb_serials_to_tunnel(&self, devices: &[String]) -> Vec<String> {
+        if self.is_empty() {
+            return devices.to_vec();
+        }
+
+        let specs = self.specs();
+        let adb_serials: Vec<&str> = specs
+            .iter()
+            .filter_map(|spec| match spec {
+                TargetSpec::Adb(serial) => Some(serial.as_str()),
+                _ => None,
+            })
+            .collect();
+        if !adb_serials.is_empty() {
+            return devices
+                .iter()
+                .filter(|serial| adb_serials.iter().any(|target| target == serial))
+                .cloned()
+                .collect();
+        }
+        if specs
+            .iter()
+            .any(|spec| matches!(spec, TargetSpec::ClientId(_)))
+        {
+            return devices.to_vec();
+        }
+        Vec::new()
+    }
+
+    /// 记录最近连接过的 LAN 地址，供设置页列表使用。
+    pub fn remember_lan(&mut self, ip: IpAddr) {
+        const MAX_RECENT_LAN: usize = 5;
+        self.recent_lan.retain(|known| *known != ip);
+        self.recent_lan.insert(0, ip);
+        self.recent_lan.truncate(MAX_RECENT_LAN);
+    }
+}
+
+/// 一条目标候选。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TargetSpec {
+    Adb(String),
+    Lan(IpAddr),
+    ClientId(String),
+}
+
+impl FromStr for TargetSpec {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let raw = raw.trim();
+        let (kind, value) = raw
+            .split_once(':')
+            .ok_or_else(|| format!("missing target kind in {raw:?}"))?;
+        let value = value.trim();
+        if value.is_empty() {
+            return Err(format!("empty target value in {raw:?}"));
+        }
+
+        match kind.trim().to_ascii_lowercase().as_str() {
+            "adb" => Ok(TargetSpec::Adb(value.to_string())),
+            "lan" => value
+                .parse::<IpAddr>()
+                .map(TargetSpec::Lan)
+                .map_err(|e| format!("invalid LAN address {value:?}: {e}")),
+            "id" => Ok(TargetSpec::ClientId(value.to_string())),
+            other => Err(format!("unknown target kind {other:?}")),
+        }
+    }
+}
+
+impl Display for TargetSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TargetSpec::Adb(serial) => write!(f, "adb:{serial}"),
+            TargetSpec::Lan(ip) => write!(f, "lan:{ip}"),
+            TargetSpec::ClientId(id) => write!(f, "id:{id}"),
+        }
+    }
+}
+
+/// 连接对端能提供的物理身份。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TargetPeer<'a> {
+    /// 手机在 ClientHello 里上报的持久化 UUID。
+    pub client_id: Option<&'a str>,
+    /// loopback 连接对应的当前 adb serial（只有唯一 tunnel 时才有值）。
+    pub serial: Option<&'a str>,
+    /// 非 loopback 的对端地址。
+    pub lan_ip: Option<IpAddr>,
+}
+
+impl TargetSpec {
+    fn matches(&self, peer: TargetPeer<'_>) -> bool {
+        match self {
+            TargetSpec::Adb(serial) => peer.serial == Some(serial.as_str()),
+            TargetSpec::Lan(ip) => peer.lan_ip == Some(*ip),
+            TargetSpec::ClientId(id) => peer.client_id == Some(id.as_str()),
+        }
+    }
+}
+
+/// 目标匹配结果。`rank` 是命中的第一条候选的下标，越小越优先。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TargetMatch {
+    pub rank: Option<usize>,
+    pub matched_by: Option<String>,
+    pub is_target: bool,
+}
+
+impl ConnectionTargetConfig {
+    pub fn match_peer(&self, peer: TargetPeer<'_>) -> TargetMatch {
+        if self.is_empty() {
+            return TargetMatch {
+                rank: None,
+                matched_by: None,
+                is_target: true,
+            };
+        }
+
+        for (rank, raw) in self.preferred.iter().enumerate() {
+            if let Ok(spec) = raw.parse::<TargetSpec>()
+                && spec.matches(peer)
+            {
+                return TargetMatch {
+                    rank: Some(rank),
+                    matched_by: Some(spec.to_string()),
+                    is_target: true,
+                };
+            }
+        }
+
+        TargetMatch {
+            rank: None,
+            matched_by: None,
+            is_target: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -173,6 +408,7 @@ impl Default for Config {
             target_latency_ms: 30,
             tcp_keepalive: Default::default(),
             on_demand_capture: Default::default(),
+            connection_target: Default::default(),
         }
     }
 }
@@ -273,16 +509,7 @@ pub struct Args {
     pub launched_automatically: bool,
 }
 
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    strum::Display,
-    strum::EnumString,
-    Serialize,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display, strum::EnumString, Serialize)]
 #[strum(ascii_case_insensitive)]
 pub enum ConnectionMode {
     Tcp,
@@ -557,8 +784,7 @@ mod tcp_keepalive_tests {
         // Tests run in parallel threads inside one process: the filename must
         // carry a per-test discriminator, otherwise two cases clobber the same
         // temp file and read each other's contents.
-        static COUNTER: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(0);
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut path = std::env::temp_dir();
         path.push(format!(
@@ -664,13 +890,193 @@ endpoint_id = "Whisper Cable"
     }
 
     #[test]
+    fn connection_target_defaults_keep_legacy_behavior() {
+        let target = ConnectionTargetConfig::default();
+
+        assert!(target.is_empty());
+        assert!(target.fallback_any);
+        assert!(target.wants_wired_tunnel());
+        // No configured target: the first wired device is used like before.
+        assert_eq!(
+            target.wired_tunnel_candidates(&["a".into(), "b".into()]),
+            Some(vec!["a".into()])
+        );
+    }
+
+    #[test]
+    fn target_specs_parse_supported_kinds() {
+        assert_eq!(
+            "adb:9e779dea".parse(),
+            Ok(TargetSpec::Adb("9e779dea".into()))
+        );
+        assert_eq!(
+            "lan:192.168.3.26".parse(),
+            Ok(TargetSpec::Lan("192.168.3.26".parse().unwrap()))
+        );
+        assert_eq!(
+            "id:abc-123".parse(),
+            Ok(TargetSpec::ClientId("abc-123".into()))
+        );
+
+        assert!("9e779dea".parse::<TargetSpec>().is_err());
+        assert!("adb:".parse::<TargetSpec>().is_err());
+        assert!("lan:not-an-ip".parse::<TargetSpec>().is_err());
+        assert!("usb:123".parse::<TargetSpec>().is_err());
+    }
+
+    #[test]
+    fn target_matching_prefers_first_listed_candidate() {
+        let target = ConnectionTargetConfig {
+            preferred: vec![
+                "lan:192.168.3.26".into(),
+                "adb:9e779dea".into(),
+                "id:phone-a".into(),
+            ],
+            ..Default::default()
+        };
+
+        let lan_match = target.match_peer(TargetPeer {
+            lan_ip: Some("192.168.3.26".parse().unwrap()),
+            ..Default::default()
+        });
+        assert!(lan_match.is_target);
+        assert_eq!(lan_match.rank, Some(0));
+
+        let adb_match = target.match_peer(TargetPeer {
+            serial: Some("9e779dea"),
+            ..Default::default()
+        });
+        assert!(adb_match.is_target);
+        assert_eq!(adb_match.rank, Some(1));
+
+        let id_match = target.match_peer(TargetPeer {
+            client_id: Some("phone-a"),
+            ..Default::default()
+        });
+        assert!(id_match.is_target);
+        assert_eq!(id_match.rank, Some(2));
+
+        let other = target.match_peer(TargetPeer {
+            client_id: Some("phone-b"),
+            lan_ip: Some("192.168.3.99".parse().unwrap()),
+            ..Default::default()
+        });
+        assert!(!other.is_target);
+        assert_eq!(other.rank, None);
+    }
+
+    #[test]
+    fn empty_target_matches_every_peer() {
+        let target = ConnectionTargetConfig::default();
+        let matched = target.match_peer(TargetPeer {
+            client_id: Some("anything"),
+            ..Default::default()
+        });
+
+        assert!(matched.is_target);
+        assert_eq!(matched.rank, None);
+    }
+
+    #[test]
+    fn lan_only_target_never_builds_a_wired_tunnel() {
+        let target = ConnectionTargetConfig {
+            preferred: vec!["lan:192.168.3.26".into()],
+            fallback_any: true,
+            ..Default::default()
+        };
+
+        assert!(!target.wants_wired_tunnel());
+        assert_eq!(target.wired_tunnel_candidates(&["9e779dea".into()]), None);
+    }
+
+    #[test]
+    fn missing_adb_target_falls_back_only_when_allowed() {
+        let strict = ConnectionTargetConfig {
+            preferred: vec!["adb:aaaa".into()],
+            fallback_any: false,
+            ..Default::default()
+        };
+        assert_eq!(strict.wired_tunnel_candidates(&["bbbb".into()]), None);
+
+        let relaxed = ConnectionTargetConfig {
+            fallback_any: true,
+            ..strict.clone()
+        };
+        assert_eq!(
+            relaxed.wired_tunnel_candidates(&["bbbb".into()]),
+            Some(vec!["bbbb".into()])
+        );
+    }
+
+    #[test]
+    fn adb_target_tunnels_only_the_matching_serial() {
+        let target = ConnectionTargetConfig {
+            preferred: vec!["adb:bbbb".into()],
+            fallback_any: false,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            target.wired_tunnel_candidates(&["aaaa".into(), "bbbb".into()]),
+            Some(vec!["bbbb".into()])
+        );
+    }
+
+    #[test]
+    fn recent_lan_is_deduplicated_and_bounded() {
+        let mut target = ConnectionTargetConfig::default();
+        for i in 1..=7 {
+            target.remember_lan(format!("192.168.3.{i}").parse().unwrap());
+        }
+        target.remember_lan("192.168.3.3".parse().unwrap());
+
+        assert_eq!(target.recent_lan.len(), 5);
+        assert_eq!(
+            target.recent_lan[0],
+            "192.168.3.3".parse::<IpAddr>().unwrap()
+        );
+    }
+
+    #[test]
+    fn legacy_config_without_connection_target_loads_with_defaults() {
+        let contents = "port = 54345\n";
+        let path = write_temp_config("target-legacy", contents);
+        let manager: zconf::ConfigManager<Config> = zconf::ConfigManager::new(&path);
+
+        assert!(manager.data().connection_target.is_empty());
+        assert!(manager.data().connection_target.fallback_any);
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn connection_target_section_is_parsed() {
+        let contents = r#"
+[connection_target]
+preferred = ["adb:9e779dea", "lan:192.168.3.26"]
+fallback_any = false
+recent_lan = ["192.168.3.40"]
+"#;
+        let path = write_temp_config("target-section", contents);
+        let manager: zconf::ConfigManager<Config> = zconf::ConfigManager::new(&path);
+
+        assert_eq!(
+            manager.data().connection_target.preferred,
+            vec!["adb:9e779dea".to_string(), "lan:192.168.3.26".to_string()]
+        );
+        assert!(!manager.data().connection_target.fallback_any);
+        assert_eq!(manager.data().connection_target.recent_lan.len(), 1);
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn first_run_writes_default_on_demand_section_to_disk() {
         // A brand-new config directory has no TOML yet. Persisting the loaded
         // defaults once must write the `[on_demand_capture]` section
         // (`enabled = true`, `endpoint_id = ""`) to disk; reloading the file
         // keeps those defaults.
-        static COUNTER: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(0);
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut path = std::env::temp_dir();
         path.push(format!(

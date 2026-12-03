@@ -3,6 +3,7 @@ package io.github.teamclouday.androidMic.domain.streaming
 import Message.Messages
 import android.content.Context
 import android.net.ConnectivityManager
+import android.os.Build
 import android.os.Messenger
 import android.util.Log
 import com.google.protobuf.ByteString
@@ -31,6 +32,9 @@ class TcpStreamer(
     private val fallbackIp: String? = null,
     /** `AUTO` keeps the stream alive across a cable pull / replug. */
     private val autoReconnect: Boolean = false,
+    /** 首次生成并持久化的手机 UUID，用于 PC 目标锁定。 */
+    private val clientId: String = "",
+    private val clientName: String = Build.MODEL,
 ) : Streamer {
 
     @Volatile
@@ -44,13 +48,27 @@ class TcpStreamer(
     private val writeLock = Any()
     private var captureListener: CaptureListener? = null
 
+    /** 身份帧每条连接只发一次；重连后重置。 */
+    @Volatile
+    private var identitySent = false
+
+    /** 当前连接的实际路径，用于 ClientHello.transport_hint。 */
+    @Volatile
+    private var transportHint = "usb"
+
+    /** PC 明确拒绝后，本次 Auto 重连窗口内不再拨号。 */
+    @Volatile
+    private var rejectedByPc = false
+
     companion object {
 
         fun wifi(
             ctx: Context,
             scope: CoroutineScope,
             ip: String,
-            port: Int
+            port: Int,
+            clientId: String = "",
+            clientName: String = Build.MODEL,
         ): TcpStreamer {
 
             // check WIFI
@@ -68,18 +86,24 @@ class TcpStreamer(
                 scope = scope,
                 tag = "WifiStreamer",
                 ip = ip,
-                port = port
+                port = port,
+                clientId = clientId,
+                clientName = clientName,
             )
         }
 
         fun adb(
             scope: CoroutineScope,
-            port: Int
+            port: Int,
+            clientId: String = "",
+            clientName: String = Build.MODEL,
         ) = TcpStreamer(
             scope = scope,
             tag = "AdbStreamer",
             ip = AutoTransport.LOOPBACK,
-            port = port
+            port = port,
+            clientId = clientId,
+            clientName = clientName,
         )
 
         /**
@@ -90,14 +114,18 @@ class TcpStreamer(
         fun auto(
             scope: CoroutineScope,
             lanIp: String?,
-            port: Int
+            port: Int,
+            clientId: String = "",
+            clientName: String = Build.MODEL,
         ) = TcpStreamer(
             scope = scope,
             tag = "AutoStreamer",
             ip = AutoTransport.LOOPBACK,
             port = port,
             fallbackIp = lanIp,
-            autoReconnect = true
+            autoReconnect = true,
+            clientId = clientId,
+            clientName = clientName,
         )
     }
 
@@ -123,7 +151,9 @@ class TcpStreamer(
             }
 
             this.socket = socket
-            Log.d(tag, "connect [$candidate]: connected")
+            transportHint = if (candidate == AutoTransport.LOOPBACK) "usb" else "lan"
+            identitySent = false
+            Log.d(tag, "connect [$candidate]: connected ($transportHint)")
             return true
         }
 
@@ -133,7 +163,7 @@ class TcpStreamer(
     // stream data through socket
     override fun start(audioStream: Flow<AudioPacket>, tx: Messenger) {
         streamJob?.cancel()
-        startReader()
+        startReader(tx)
 
         streamJob = scope.launch {
             audioStream.collect { data ->
@@ -179,6 +209,8 @@ class TcpStreamer(
     override fun disconnect(): Boolean {
         reconnectJob?.cancel()
         reconnectJob = null
+        rejectedByPc = false
+        identitySent = false
         val hadSocket = socket != null
         teardownStream()
         Log.d(tag, "disconnect: complete")
@@ -244,13 +276,13 @@ class TcpStreamer(
             closeCurrentSocket()
 
             val deadline = System.currentTimeMillis() + AutoTransport.RECONNECT_WINDOW_MS
-            while (isActive && System.currentTimeMillis() < deadline) {
+            while (isActive && !rejectedByPc && System.currentTimeMillis() < deadline) {
                 delay(AutoTransport.RECONNECT_DELAY_MS)
 
                 for (candidate in AutoTransport.candidates(fallbackIp)) {
                     // `createSocket` and `handShake` block; a user disconnect or a
                     // newer reconnect must not end up with a socket nobody owns.
-                    if (!isActive) return@launch
+                    if (!isActive || rejectedByPc) return@launch
 
                     val newSocket =
                         createSocket(candidate, port, AutoTransport.CONNECT_TIMEOUT_MS)
@@ -271,8 +303,10 @@ class TcpStreamer(
                     }
 
                     socket = newSocket
-                    startReader()
-                    Log.d(tag, "reconnected [$candidate]")
+                    transportHint = if (candidate == AutoTransport.LOOPBACK) "usb" else "lan"
+                    identitySent = false
+                    startReader(tx)
+                    Log.d(tag, "reconnected [$candidate] ($transportHint)")
                     return@launch
                 }
             }
@@ -322,7 +356,7 @@ class TcpStreamer(
      * Reader coroutine for PC -> phone control frames (4-byte big-endian length +
      * CaptureEnvelope). Started after the handshake; only TCP/ADB carry on-demand control.
      */
-    private fun startReader() {
+    private fun startReader(tx: Messenger?) {
         readerJob?.cancel()
         val socket = socket ?: return
 
@@ -356,10 +390,26 @@ class TcpStreamer(
                     break
                 }
 
+                // 身份拒绝帧带魔数，不能按 CaptureEnvelope 解析。
+                if (hasIdentityMagic(payload)) {
+                    val reason = parseIdentityReject(payload)
+                    Log.d(tag, "identity frame=${payload.joinToString("") { "%02x".format(it) }} reason=$reason")
+                    if (reason != null) {
+                        handleReject(tx, reason)
+                        return@launch
+                    }
+                    continue
+                }
+
                 val message = parseCaptureEnvelope(payload) ?: continue
                 when (message) {
                     is CaptureMessage.Hello -> handleHello(message)
                     is CaptureMessage.Control -> captureListener?.onCaptureControl(message.enabled)
+                    is CaptureMessage.IdentityRequest -> sendClientHello()
+                    is CaptureMessage.Reject -> {
+                        handleReject(tx, message.reason)
+                        return@launch
+                    }
                 }
             }
 
@@ -373,6 +423,44 @@ class TcpStreamer(
             }
             Log.d(tag, "reader: stopped")
         }
+    }
+
+    /** 回复 PC 的身份请求；每条连接只发一次。 */
+    private fun sendClientHello() {
+        if (identitySent) return
+        if (clientId.isBlank()) {
+            Log.w(tag, "no client id configured; PC target lock will fall back to IP/USB")
+            return
+        }
+
+        val payload = buildClientHello(
+            clientId = clientId,
+            name = clientName,
+            model = Build.MODEL,
+            transportHint = transportHint,
+        )
+        try {
+            writeFramed(payload)
+            identitySent = true
+            Log.d(tag, "ClientHello sent (id=$clientId, transport=$transportHint)")
+        } catch (e: IOException) {
+            Log.d(tag, "ClientHello write failed: ${e.message}")
+        }
+    }
+
+    /**
+     * PC 明确拒绝：停止 Auto 重连窗口，通知服务停止采集，并把原因送到界面。
+     * 不再反复拨号，避免被锁定手机持续抢占连接。
+     */
+    private fun handleReject(tx: Messenger?, reason: Int) {
+        rejectedByPc = true
+        reconnectJob?.cancel()
+        reconnectJob = null
+        Log.w(tag, "PC rejected this phone (reason=$reason); giving up this reconnect window")
+        captureListener?.onCaptureRejected(reason)
+        closeCurrentSocket()
+        teardownStream()
+        runCatching { tx?.send(CommandData(Command.StopStream).toCommandMsg()) }
     }
 
     private fun handleHello(hello: CaptureMessage.Hello) {

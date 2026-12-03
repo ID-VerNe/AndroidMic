@@ -53,19 +53,51 @@ pub struct CaptureControl {
     #[prost(bool, tag = "1")]
     pub enabled: bool,
 }
+/// 手机身份：PC 发 IdentityRequest 后，手机在握手完成的连接上回复一次。
+/// 旧手机不认这个字段，会按未知 oneof 忽略；旧 PC 也不会发这个请求。
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ClientHello {
+    /// 手机首次生成并持久化的 UUID
+    #[prost(string, tag = "1")]
+    pub client_id: ::prost::alloc::string::String,
+    /// 用户可读名称（Build.MODEL）
+    #[prost(string, tag = "2")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub model: ::prost::alloc::string::String,
+    /// usb / lan
+    #[prost(string, tag = "4")]
+    pub transport_hint: ::prost::alloc::string::String,
+    #[prost(uint32, tag = "5")]
+    pub protocol_version: u32,
+}
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CaptureReject {
+    #[prost(enumeration = "RejectReason", tag = "1")]
+    pub reason: i32,
+}
+/// 不依赖 on-demand 开关的身份请求：旧手机会忽略未知 oneof。
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct IdentityRequest {}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CaptureEnvelope {
-    #[prost(oneof = "capture_envelope::Payload", tags = "1, 2")]
+    #[prost(oneof = "capture_envelope::Payload", tags = "1, 2, 3, 4, 5")]
     pub payload: ::core::option::Option<capture_envelope::Payload>,
 }
 /// Nested message and enum types in `CaptureEnvelope`.
 pub mod capture_envelope {
-    #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Oneof)]
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
     pub enum Payload {
         #[prost(message, tag = "1")]
         Hello(super::CaptureHello),
         #[prost(message, tag = "2")]
         Control(super::CaptureControl),
+        #[prost(message, tag = "3")]
+        ClientHello(super::ClientHello),
+        #[prost(message, tag = "4")]
+        Reject(super::CaptureReject),
+        #[prost(message, tag = "5")]
+        IdentityRequest(super::IdentityRequest),
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
@@ -76,4 +108,37 @@ pub struct CaptureHelloAck {
     pub capabilities: u32,
     #[prost(uint32, tag = "3")]
     pub nonce: u32,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum RejectReason {
+    Unspecified = 0,
+    /// PC 已锁定其他手机
+    NotTarget = 1,
+    Busy = 2,
+    Version = 3,
+}
+impl RejectReason {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "REJECT_REASON_UNSPECIFIED",
+            Self::NotTarget => "NOT_TARGET",
+            Self::Busy => "BUSY",
+            Self::Version => "VERSION",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "REJECT_REASON_UNSPECIFIED" => Some(Self::Unspecified),
+            "NOT_TARGET" => Some(Self::NotTarget),
+            "BUSY" => Some(Self::Busy),
+            "VERSION" => Some(Self::Version),
+            _ => None,
+        }
+    }
 }
