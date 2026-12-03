@@ -263,16 +263,27 @@ class ForegroundService : Service() {
      */
     private fun attemptRemoteWake(generation: Int, attempt: Int, pcIp: String?, pcPort: Int) {
         if (generation != wakeGeneration) return
-        if (states.isStreamStarted) return
 
+        // 即使已经在串流也要先更新地址/端口：插入 USB 后 PC 会把这台设备
+        // 迁移到它自己的 loopback 端口，手机下一次重连必须拨新端口才能落回
+        // tunnel，而不是一直走 Wi-Fi。
         val prefs = AndroidMicApp.appModule.appPreferences
+        applyRemoteAddress(prefs, pcIp, pcPort)
+
+        if (states.isStreamStarted) {
+            // 已经在串流：让下一次 Auto 重连直接拨 PC 为本机分配的新端口，
+            // 否则会落到别的设备的 lane 上。
+            if (pcPort > 0) {
+                managerStream?.updatePort(pcPort)
+            }
+            return
+        }
+
         if (!remoteWakeAllowed(prefs)) {
             Log.i(TAG, "remote wake: declined by the phone settings")
             stopRemoteWake(generation)
             return
         }
-
-        applyRemoteAddress(prefs, pcIp, pcPort)
 
         val parsed = runBlocking { CommandData.fromPref(prefs, Command.StartStream) }
         val data = when (parsed) {

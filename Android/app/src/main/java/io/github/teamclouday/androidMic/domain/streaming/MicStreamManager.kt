@@ -60,6 +60,11 @@ class MicStreamManager(
         streamer.setCaptureListener(listener)
     }
 
+    /** 更新 PC 为本机分配的 loopback 端口（下一次重连生效）。 */
+    fun updatePort(port: Int) {
+        streamer.updatePort(port)
+    }
+
     fun stop() {
         streamer.disconnect()
     }

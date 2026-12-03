@@ -14,7 +14,7 @@ use crate::{
 use super::{
     AudioStream, ConnectError, StreamerTrait, TransportPath,
     auto_streamer::wake_if_due,
-    tcp_streamer::{TcpStreamer, TcpStreamerState},
+    tcp_streamer::{MAX_SESSIONS, ReversePortMap, TcpStreamer},
 };
 
 pub struct AdbStreamer {
@@ -24,8 +24,8 @@ pub struct AdbStreamer {
     device_watch: JoinHandle<()>,
     /// 手动 ADB 模式的目标锁定；为空时保持旧行为（所有设备）。
     target: ConnectionTargetConfig,
-    /// loopback 连接对应的 adb serial 提示，与 TcpStreamer 共享。
-    tunnel_serial: Arc<Mutex<Option<String>>>,
+    /// `serial -> loopback 端口` 的稳定分配，与 TcpStreamer 共享。
+    ports: Arc<Mutex<ReversePortMap>>,
 }
 
 /// how often the device watcher runs `adb devices`
@@ -282,51 +282,66 @@ pub(crate) async fn ensure_reverse_proxy(device_id: &str, port: u16) -> Result<(
     Ok(())
 }
 
-/// Recreate the reverse proxy for every given device.
-/// `new()` and the post-drop recovery path share this sequence.
-async fn recreate_reverse_proxies(devices: &[String], port: u16) -> Result<(), ConnectError> {
-    if devices.is_empty() {
-        return Err(ConnectError::NoAdbDevice);
+/// 清掉该设备在其它 lane 端口上的旧 tunnel，保证一台设备只有一个 loopback
+/// 端口（进程被强杀后可能留下上一次运行的映射）。
+pub(crate) async fn remove_other_lane_tunnels(serial: &str, keep: u16, lane_ports: &[u16]) {
+    for port in lane_ports.iter().copied().filter(|port| *port != keep) {
+        if let Err(e) = remove_adb_reverse_proxy(serial, port).await
+            && !e.to_string().contains("not found")
+        {
+            debug!("cannot remove stale adb proxy {serial}:{port}: {e}");
+        }
     }
-
-    for device_id in devices {
-        ensure_reverse_proxy(device_id, port).await?;
-    }
-
-    Ok(())
 }
 
-/// 更新身份提示：只有唯一 tunnel 时才能把 loopback 连接归到某台设备。
-fn update_tunnel_hint(hint: &Mutex<Option<String>>, devices: &[String]) {
-    if let Ok(mut hint) = hint.lock() {
-        *hint = (devices.len() == 1).then(|| devices[0].clone());
+/// 端口分配失败/设备离线时回收旧 tunnel。
+pub(crate) async fn remove_port_tunnels(serial: &str, ports: &[u16]) {
+    for port in ports {
+        if let Err(e) = remove_adb_reverse_proxy(serial, *port).await
+            && !e.to_string().contains("not found")
+        {
+            debug!("cannot remove adb proxy {serial}:{port}: {e}");
+        }
     }
 }
 
 /// Rebuild the reverse proxy with a few bounded retries. A `adb kill-server`
 /// or a replug can remove the tunnel while the local TCP listener stays alive.
-/// 成功时返回实际建好 tunnel 的设备列表，供调用方更新身份提示。
+/// 成功时返回每台设备分到的 `(serial, port)`。
 async fn rebuild_reverse_proxies(
-    port: u16,
+    ports: &Arc<Mutex<ReversePortMap>>,
     target: &ConnectionTargetConfig,
-) -> Result<Vec<String>, ConnectError> {
+) -> Result<Vec<(String, u16)>, ConnectError> {
     let mut last_error = None;
 
     for attempt in 0..ADB_REVERSE_ATTEMPTS {
         let result = match get_connected_devices().await {
             Ok(devices) => {
-                let devices = target.adb_serials_to_tunnel(&devices);
-                recreate_reverse_proxies(&devices, port)
-                    .await
-                    .map(|()| devices)
+                let desired = target.adb_serials_to_tunnel(&devices);
+                let assignments = ports
+                    .lock()
+                    .map(|mut map| map.assign(&desired))
+                    .unwrap_or_default();
+                let mut established = Vec::new();
+                let mut failure = None;
+                for (serial, port) in &assignments {
+                    match ensure_reverse_proxy(serial, *port).await {
+                        Ok(()) => established.push((serial.clone(), *port)),
+                        Err(e) => failure = Some(e),
+                    }
+                }
+                match failure {
+                    Some(e) => Err(e),
+                    None => Ok(established),
+                }
             }
             Err(e) => Err(e),
         };
 
         match result {
-            Ok(devices) => {
-                info!("adb reverse proxy rebuilt");
-                return Ok(devices);
+            Ok(assignments) => {
+                info!("adb reverse proxy rebuilt: {assignments:?}");
+                return Ok(assignments);
             }
             Err(e) => {
                 warn!(
@@ -465,13 +480,15 @@ pub(crate) async fn wake_android_app(
 /// Poll `adb devices` for the lifetime of the streamer. The watcher is a
 /// separate task so it never cancels the TCP accept/handshake path.
 fn spawn_device_watch(
-    port: u16,
+    ports: Arc<Mutex<ReversePortMap>>,
     initially_present: bool,
     target: ConnectionTargetConfig,
-    tunnel_serial: Arc<Mutex<Option<String>>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut present = initially_present;
+        // 当前已建立 tunnel 的 (serial, port)。
+        let mut tunneled: Vec<(String, u16)> = Vec::new();
+        let mut wake_note = None;
 
         loop {
             tokio::time::sleep(DEVICE_POLL_INTERVAL).await;
@@ -483,32 +500,59 @@ fn spawn_device_watch(
                     continue;
                 }
             };
+            let assignments = {
+                let Ok(mut map) = ports.lock() else {
+                    continue;
+                };
+                map.assign(&devices)
+            };
+            let lane_ports = ports.lock().map(|map| map.lane_ports()).unwrap_or_default();
 
             let now_present = !devices.is_empty();
-
             if now_present && !present {
                 info!("adb device attached: {devices:?}");
-                match recreate_reverse_proxies(&devices, port).await {
-                    Ok(()) => {
-                        present = true;
-                        // Connect 时设备还没插上、之后才插入：tunnel 建好后
-                        // 必须补上身份提示，否则目标手机从 loopback 连进来
-                        // 时会被当成“未知来源”拒绝。
-                        update_tunnel_hint(&tunnel_serial, &devices);
-                        let mut device_note = None;
-                        for device_id in &devices {
-                            // a flapping cable re-attaches the device, but it
-                            // must not wake the phone on every replug
-                            wake_if_due(device_id, None, port, &mut device_note).await;
-                        }
-                    }
-                    Err(e) => warn!("can't create adb reverse proxy: {e}"),
-                }
             } else if !now_present && present {
                 info!("adb device detached");
-                present = false;
-                update_tunnel_hint(&tunnel_serial, &[]);
             }
+            present = now_present;
+
+            // 端口变化或设备移除：按旧端口精确删除，避免手机拨到别人的 lane。
+            let stale: Vec<(String, u16)> = tunneled
+                .iter()
+                .filter(|(serial, port)| {
+                    !assignments
+                        .iter()
+                        .any(|(assigned, assigned_port)| assigned == serial && assigned_port == port)
+                })
+                .cloned()
+                .collect();
+            for (serial, port) in stale {
+                if let Err(e) = remove_adb_reverse_proxy(&serial, port).await {
+                    warn!("cannot remove adb proxy for {serial}:{port}: {e}");
+                }
+            }
+
+            let mut established = Vec::new();
+            for (serial, port) in &assignments {
+                let already = tunneled
+                    .iter()
+                    .any(|(known, known_port)| known == serial && known_port == port);
+                if already {
+                    established.push((serial.clone(), *port));
+                    continue;
+                }
+
+                info!("adb device selected: {serial} on port {port}");
+                match ensure_reverse_proxy(serial, *port).await {
+                    Ok(()) => {
+                        remove_other_lane_tunnels(serial, *port, &lane_ports).await;
+                        established.push((serial.clone(), *port));
+                        wake_if_due(serial, None, *port, &mut wake_note).await;
+                    }
+                    Err(e) => warn!("can't create adb reverse proxy for {serial}: {e}"),
+                }
+            }
+            tunneled = established;
         }
     })
 }
@@ -520,7 +564,10 @@ pub async fn new(
     on_demand_enabled: bool,
     target: ConnectionTargetConfig,
 ) -> Result<AdbStreamer, ConnectError> {
-    let tunnel_serial = Arc::new(Mutex::new(None));
+    let ports = Arc::new(Mutex::new(ReversePortMap::new(
+        port,
+        MAX_SESSIONS as u16,
+    )));
     let tcp_streamer = tcp_streamer::new(
         "127.0.0.1".parse().unwrap(),
         port,
@@ -528,51 +575,64 @@ pub async fn new(
         keepalive,
         on_demand_enabled,
         target.clone(),
-        tunnel_serial.clone(),
+        MAX_SESSIONS as u16,
+        ports.clone(),
     )
     .await?;
     let port = tcp_streamer.port;
 
     let devices = target.adb_serials_to_tunnel(&get_connected_devices().await?);
-    let present = !devices.is_empty();
+    let assignments = ports
+        .lock()
+        .map(|mut map| map.assign(&devices))
+        .unwrap_or_default();
+    let present = !assignments.is_empty();
 
     if present {
-        recreate_reverse_proxies(&devices, port).await?;
-        update_tunnel_hint(&tunnel_serial, &devices);
+        let lane_ports = ports.lock().map(|map| map.lane_ports()).unwrap_or_default();
+        for (serial, device_port) in &assignments {
+            ensure_reverse_proxy(serial, *device_port).await?;
+            remove_other_lane_tunnels(serial, *device_port, &lane_ports).await;
+        }
         let mut note = None;
-        for device_id in &devices {
+        for (serial, device_port) in &assignments {
             // explicit ADB mode used to wake on every Connect; keep the
             // process-wide backoff so it obeys the same floor
-            wake_if_due(device_id, None, port, &mut note).await;
+            wake_if_due(serial, None, *device_port, &mut note).await;
         }
     } else {
         info!("no matching adb device at startup, waiting for one on port {port}");
     }
 
-    let device_watch = spawn_device_watch(port, present, target.clone(), tunnel_serial.clone());
+    let device_watch = spawn_device_watch(ports.clone(), present, target.clone());
 
     let streamer = AdbStreamer {
         tcp_streamer,
         device_watch,
         target,
-        tunnel_serial,
+        ports,
     };
     Ok(streamer)
 }
 
 impl StreamerTrait for AdbStreamer {
     async fn next(&mut self) -> Result<Option<StreamerMsg>, ConnectError> {
-        let was_streaming = matches!(&self.tcp_streamer.state, TcpStreamerState::Streaming { .. });
+        let was_streaming = self.tcp_streamer.is_streaming();
         let msg = self.tcp_streamer.next().await?;
 
         if was_streaming && matches!(msg, Some(StreamerMsg::Listening { .. })) {
             info!("rebuilding adb reverse proxy after the connection dropped");
             // The local listener is already back up. If the phone was unplugged
             // there is nothing to rebuild yet, so keep the `Listening` message
-            // and let a later Connect (or the device watcher) restore the tunnel
-            // instead of turning the drop into a streamer error.
-            match rebuild_reverse_proxies(self.tcp_streamer.port, &self.target).await {
-                Ok(devices) => update_tunnel_hint(&self.tunnel_serial, &devices),
+            // and let the device watcher restore the tunnel instead of turning
+            // the drop into a streamer error.
+            match rebuild_reverse_proxies(&self.ports, &self.target).await {
+                Ok(assignments) => {
+                    let lane_ports = self.ports.lock().map(|map| map.lane_ports()).unwrap_or_default();
+                    for (serial, port) in &assignments {
+                        remove_other_lane_tunnels(serial, *port, &lane_ports).await;
+                    }
+                }
                 Err(e) => {
                     warn!("can't rebuild adb reverse proxy after the connection dropped: {e}")
                 }
@@ -616,18 +676,19 @@ impl StreamerTrait for AdbStreamer {
     }
 
     fn status(&self) -> StreamerMsg {
-        match &self.tcp_streamer.state {
-            TcpStreamerState::Listening { .. } => StreamerMsg::Listening {
-                ip: None,
-                port: None,
-            },
-            TcpStreamerState::Streaming { .. } => StreamerMsg::Connected {
+        if self.tcp_streamer.is_streaming() {
+            StreamerMsg::Connected {
                 ip: None,
                 port: None,
                 mode: ConnectionMode::Adb,
                 path: Some(TransportPath::Wired),
                 client: None,
-            },
+            }
+        } else {
+            StreamerMsg::Listening {
+                ip: None,
+                port: None,
+            }
         }
     }
 }
@@ -635,14 +696,13 @@ impl StreamerTrait for AdbStreamer {
 impl Drop for AdbStreamer {
     fn drop(&mut self) {
         self.device_watch.abort();
-        let port = self.tcp_streamer.port;
+        let ports = self.ports.clone();
         tokio::spawn(async move {
+            let lane_ports = ports.lock().map(|map| map.lane_ports()).unwrap_or_default();
             let devices: Vec<String> = get_connected_devices().await.unwrap_or_default();
 
             for device_id in devices {
-                if let Err(e) = remove_adb_reverse_proxy(&device_id, port).await {
-                    warn!("cannot remove adb proxy for device {device_id}: {e}");
-                }
+                remove_port_tunnels(&device_id, &lane_ports).await;
             }
         });
     }
@@ -714,18 +774,17 @@ emulator-5554          device product:sdk_gphone64_x86_64 model:sdk_gphone64_x86
     }
 
     #[test]
-    fn tunnel_hint_tracks_a_single_device() {
-        let hint = Mutex::new(None);
-
-        update_tunnel_hint(&hint, &[]);
-        assert!(hint.lock().unwrap().is_none());
-
-        update_tunnel_hint(&hint, &["9e779dea".into()]);
-        assert_eq!(hint.lock().unwrap().as_deref(), Some("9e779dea"));
-
-        // 两台设备共享同一端口时，loopback 连接无法归属到某一台。
-        update_tunnel_hint(&hint, &["9e779dea".into(), "392QBFDR222L5".into()]);
-        assert!(hint.lock().unwrap().is_none());
+    fn reverse_port_map_assigns_distinct_ports_to_wired_devices() {
+        // 两台 USB 手机不再共享一个 loopback 端口：PC 侧按 accept 端口归属设备。
+        let mut map = ReversePortMap::new(54345, 2);
+        assert_eq!(
+            map.assign(&["9e779dea".into(), "392QBFDR222L5".into()]),
+            vec![
+                ("9e779dea".into(), 54345),
+                ("392QBFDR222L5".into(), 54346)
+            ]
+        );
+        assert_eq!(map.serial_for_port(54346).as_deref(), Some("392QBFDR222L5"));
     }
 
     #[test]

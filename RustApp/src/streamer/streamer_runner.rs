@@ -8,6 +8,7 @@ use futures::{
 };
 use std::fmt::Debug;
 use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc::{self, Sender};
 
 use crate::audio::{AudioProcessParams, playout::PlayoutWriter};
@@ -269,7 +270,10 @@ pub fn sub() -> impl Stream<Item = StreamerMsg> {
                                             keepalive,
                                             on_demand_enabled,
                                             target,
-                                            Default::default(),
+                                            1,
+                                            Arc::new(Mutex::new(
+                                                tcp_streamer::ReversePortMap::new(port, 1),
+                                            )),
                                         )
                                         .await
                                         .map(Streamer::from),
