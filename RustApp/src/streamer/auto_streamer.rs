@@ -177,6 +177,9 @@ fn spawn_device_watch(
     tokio::spawn(async move {
         // 当前已建好 tunnel 的 (serial, port)。
         let mut tunneled: Vec<(String, u16)> = Vec::new();
+        // 目标设备 tunnel 已就绪、但 wake 被 backoff 跳过：后续 tick 重试，
+        // wake 真正发出后才 kick。
+        let mut kick_pending: Vec<String> = Vec::new();
         // 已经清理过旧 tunnel 的非目标设备，避免每 2s 重复执行 adb reverse。
         let mut cleaned: Vec<String> = Vec::new();
         // tracker per failure category: clearing one must not silence another
@@ -260,6 +263,7 @@ fn spawn_device_watch(
                 if let Err(e) = remove_adb_reverse_proxy(&serial, port).await {
                     warn!("cannot remove adb proxy for {serial}:{port}: {e}");
                 }
+                kick_pending.retain(|pending| pending != &serial);
             }
 
             // 进程被强杀时 Drop 不会执行，上一次运行留下的 reverse 可能还在。
@@ -303,8 +307,14 @@ fn spawn_device_watch(
                                 wake_if_due(serial, fallback_ip, *port, &mut wake_note).await;
                             // Only a real target may preempt the current
                             // stream; fallback devices must not.
-                            if is_target && woke {
-                                usb_kick.notify_one();
+                            if is_target {
+                                if woke {
+                                    usb_kick.notify_one();
+                                } else if !kick_pending.contains(serial) {
+                                    // Wake was throttled: retry next tick and
+                                    // kick only once the port reached the phone.
+                                    kick_pending.push(serial.clone());
+                                }
                             }
                         }
                         Err(e) => note_once(
@@ -328,8 +338,12 @@ fn spawn_device_watch(
                                     let woke =
                                         wake_if_due(serial, fallback_ip, *port, &mut wake_note)
                                             .await;
-                                    if is_target && woke {
-                                        usb_kick.notify_one();
+                                    if is_target {
+                                        if woke {
+                                            usb_kick.notify_one();
+                                        } else if !kick_pending.contains(serial) {
+                                            kick_pending.push(serial.clone());
+                                        }
                                     }
                                 }
                                 Err(e) => note_once(
@@ -391,6 +405,34 @@ fn spawn_device_watch(
                 };
                 note_once(&mut unauthorized_note, note);
             }
+
+            // wake 被 backoff 跳过的目标设备：等 backoff 到期后重试，成功再
+            // kick，避免手机先拨旧端口落到别的 lane。
+            let mut woken = Vec::new();
+            for (serial, port) in &assignments {
+                if !kick_pending.contains(serial) {
+                    continue;
+                }
+                let is_target = target
+                    .match_peer(TargetPeer {
+                        serial: Some(serial),
+                        ..Default::default()
+                    })
+                    .is_target;
+                if !is_target {
+                    continue;
+                }
+                if wake_if_due(serial, fallback_ip, *port, &mut wake_note).await {
+                    usb_kick.notify_one();
+                    woken.push(serial.clone());
+                }
+            }
+            kick_pending.retain(|serial| {
+                !woken.contains(serial)
+                    && assignments
+                        .iter()
+                        .any(|(assigned, _)| assigned == serial)
+            });
 
             if established.is_empty() && !tunneled.is_empty() && assignments.is_empty() {
                 info!("USB link lost; waiting for the phone over Wi-Fi");
