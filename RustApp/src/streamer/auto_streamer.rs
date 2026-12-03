@@ -129,29 +129,35 @@ pub struct AutoStreamer {
 /// Shared by every wake path — the Auto watcher, the ADB watcher and the
 /// explicit-ADB startup — so a flapping cable cannot wake the phone on every
 /// replug just because the mode is not `Auto`.
+/// Returns whether a wake intent was actually sent. Callers use this to avoid
+/// kicking a LAN stream when the phone has not learned its new port yet.
 pub(crate) async fn wake_if_due(
     serial: &str,
     fallback_ip: Option<IpAddr>,
     port: u16,
     note: &mut Option<String>,
-) {
+) -> bool {
     let allowed = {
         let mut gate = wake_gate().lock().expect("wake gate poisoned");
         gate.allow(serial, Instant::now())
     };
     if !allowed {
         debug!("wake for {serial} deferred by the per-device backoff");
-        return;
+        return false;
     }
 
-    if let Err(e) = wake_android_app(serial, fallback_ip, port).await {
-        note_once(note, format!("can't wake AndroidMic on {serial}: {e}"));
+    match wake_android_app(serial, fallback_ip, port).await {
+        Ok(()) => true,
+        Err(e) => {
+            note_once(note, format!("can't wake AndroidMic on {serial}: {e}"));
+            false
+        }
     }
 }
 
 /// Log `note` only when it differs from the previous one, so a cable that stays
 /// plugged in without authorization produces one line instead of one per tick.
-fn note_once(last: &mut Option<String>, note: String) {
+pub(crate) fn note_once(last: &mut Option<String>, note: String) {
     if last.as_deref() != Some(note.as_str()) {
         warn!("{note}");
         *last = Some(note);
@@ -290,11 +296,14 @@ fn spawn_device_watch(
                             // already running over Wi-Fi has to be told by
                             // the only side that noticed the attach. Wake
                             // first so the phone learns its own port before
-                            // the socket is closed.
-                            wake_if_due(serial, fallback_ip, *port, &mut wake_note).await;
+                            // the socket is closed; only kick when the wake
+                            // actually went out, otherwise the phone would
+                            // re-dial a stale port and land on another lane.
+                            let woke =
+                                wake_if_due(serial, fallback_ip, *port, &mut wake_note).await;
                             // Only a real target may preempt the current
                             // stream; fallback devices must not.
-                            if is_target {
+                            if is_target && woke {
                                 usb_kick.notify_one();
                             }
                         }
@@ -316,8 +325,10 @@ fn spawn_device_watch(
                                     // restart took the app down with it. Wake
                                     // before the kick for the same reason as
                                     // the attach path above.
-                                    wake_if_due(serial, fallback_ip, *port, &mut wake_note).await;
-                                    if is_target {
+                                    let woke =
+                                        wake_if_due(serial, fallback_ip, *port, &mut wake_note)
+                                            .await;
+                                    if is_target && woke {
                                         usb_kick.notify_one();
                                     }
                                 }

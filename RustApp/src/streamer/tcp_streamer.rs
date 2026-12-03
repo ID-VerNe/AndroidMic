@@ -12,6 +12,7 @@ use socket2::{SockRef, TcpKeepalive};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpSocket, TcpStream},
+    sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
 };
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
@@ -53,6 +54,9 @@ const IDENTITY_TIMEOUT: Duration = Duration::from_millis(800);
 
 /// 同一时刻保留的最大 TCP 会话数（含 standby）。
 pub(crate) const MAX_SESSIONS: usize = 4;
+/// 允许同时在后台做 CHECK 握手的连接数。握手放在独立任务里，慢连接/端口
+/// 扫描不能阻塞已有会话的帧读取。
+const MAX_HANDSHAKES: usize = 8;
 
 /// `adb serial -> 本机 loopback 端口` 的稳定分配表。
 ///
@@ -238,6 +242,17 @@ pub struct TcpStreamer {
     ports: Arc<Mutex<ReversePortMap>>,
     /// 待上报给 UI 的消息队列（一次 `next()` 只交出一条）。
     pending: VecDeque<StreamerMsg>,
+    /// 后台握手的完成通知；握手成功才带着 stream 回来。
+    handshake_tx: UnboundedSender<HandshakeDone>,
+    handshake_rx: UnboundedReceiver<HandshakeDone>,
+    handshakes_in_flight: usize,
+}
+
+/// 一次后台 CHECK 握手的结果。`stream` 为 `None` 表示握手失败/超时。
+struct HandshakeDone {
+    lane_index: usize,
+    addr: SocketAddr,
+    stream: Option<TcpStream>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -305,6 +320,8 @@ pub async fn new(
         keepalive.retry_count()
     );
 
+    let (handshake_tx, handshake_rx) = unbounded_channel();
+
     Ok(TcpStreamer {
         ip,
         port: base,
@@ -322,6 +339,9 @@ pub async fn new(
         target,
         ports,
         pending: VecDeque::new(),
+        handshake_tx,
+        handshake_rx,
+        handshakes_in_flight: 0,
     })
 }
 
@@ -644,6 +664,10 @@ impl TcpStreamer {
                 )
             }));
         }
+        let handshake_rx = &mut self.handshake_rx;
+        events.push(Box::pin(async move {
+            Event::Handshake(handshake_rx.recv().await)
+        }));
         if let Some(deadline) = deadline {
             events.push(Box::pin(async move {
                 tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
@@ -658,7 +682,13 @@ impl TcpStreamer {
         match event {
             Event::Accept(index, result) => {
                 let (stream, addr) = result.map_err(ConnectError::CantAccept)?;
-                self.handle_accept(index, stream, addr).await?;
+                self.begin_accept(index, stream, addr);
+            }
+            Event::Handshake(done) => {
+                self.handshakes_in_flight = self.handshakes_in_flight.saturating_sub(1);
+                if let Some(done) = done {
+                    self.finish_accept(done).await?;
+                }
             }
             Event::Frame(id, frame) => match frame {
                 Some(Ok(frame)) => self.on_frame(id, frame)?,
@@ -677,20 +707,42 @@ impl TcpStreamer {
         Ok(())
     }
 
-    async fn handle_accept(
-        &mut self,
-        lane_index: usize,
-        mut stream: TcpStream,
-        addr: SocketAddr,
-    ) -> Result<(), ConnectError> {
+    /// 接受连接后立刻把 CHECK 握手丢到独立任务里：慢连接、端口扫描不能阻塞
+    /// 已有会话的帧读取。
+    fn begin_accept(&mut self, lane_index: usize, mut stream: TcpStream, addr: SocketAddr) {
+        if self.lanes.get(lane_index).is_none() {
+            return;
+        }
+        if self.handshakes_in_flight >= MAX_HANDSHAKES {
+            warn!("dropping {addr}: {MAX_HANDSHAKES} handshakes already in flight");
+            return;
+        }
+
+        self.handshakes_in_flight += 1;
+        let tx = self.handshake_tx.clone();
+        tokio::spawn(async move {
+            let ok = handshake(&mut stream, addr).await;
+            // 失败也要回报一次，调用方才能把 in-flight 计数减回去。
+            let _ = tx.send(HandshakeDone {
+                lane_index,
+                addr,
+                stream: ok.then_some(stream),
+            });
+        });
+    }
+
+    async fn finish_accept(&mut self, done: HandshakeDone) -> Result<(), ConnectError> {
+        let HandshakeDone {
+            lane_index,
+            addr,
+            stream: Some(stream),
+        } = done
+        else {
+            return Ok(());
+        };
         let Some(lane_port) = self.lanes.get(lane_index).map(|lane| lane.port) else {
             return Ok(());
         };
-
-        // 畸形连接（端口扫描、旧进程、随手 nc）不能把整个监听器打掉。
-        if !handshake(&mut stream, addr).await {
-            return Ok(());
-        }
 
         // Enable TCP keepalive so a peer that vanishes without sending FIN
         // (e.g. Wi-Fi turned off) is detected instead of leaving the read
@@ -709,18 +761,27 @@ impl TcpStreamer {
         let mut framed = Framed::new(stream, LengthDelimitedCodec::new());
 
         if self.sessions.len() >= MAX_SESSIONS {
-            warn!(
-                "rejecting {addr}: {} sessions already online (max {MAX_SESSIONS})",
-                self.sessions.len()
-            );
-            let reject = CaptureReject {
-                reason: RejectReason::Busy as i32,
-            };
-            let mut payload = Vec::with_capacity(IDENTITY_MAGIC.len() + reject.encoded_len());
-            payload.extend_from_slice(IDENTITY_MAGIC);
-            reject.encode(&mut payload).ok();
-            let _ = framed.send(prost::bytes::Bytes::from(payload)).await;
-            return Ok(());
+            // 目标手机必须能随时挤进来：容量满时先驱逐一条已判定为
+            // 非目标、非活跃的 standby，而不是直接 BUSY。
+            if let Some(evicted) = self.evictable_standby() {
+                warn!(
+                    "session capacity reached; evicting standby session {evicted} for {addr}"
+                );
+                self.close_session(evicted);
+            } else {
+                warn!(
+                    "rejecting {addr}: {} sessions already online (max {MAX_SESSIONS})",
+                    self.sessions.len()
+                );
+                let reject = CaptureReject {
+                    reason: RejectReason::Busy as i32,
+                };
+                let mut payload = Vec::with_capacity(IDENTITY_MAGIC.len() + reject.encoded_len());
+                payload.extend_from_slice(IDENTITY_MAGIC);
+                reject.encode(&mut payload).ok();
+                let _ = framed.send(prost::bytes::Bytes::from(payload)).await;
+                return Ok(());
+            }
         }
 
         let mut capture = CaptureChannel::new(self.capture_enabled);
@@ -811,6 +872,34 @@ impl TcpStreamer {
             connected_at,
         });
         Ok(())
+    }
+
+    /// 容量满时找出可以给新连接让位的会话：已判定、非活跃、非目标。
+    /// 目标设备不能因为 4 台非目标旧手机在线而一直收到 BUSY。
+    fn evictable_standby(&self) -> Option<u64> {
+        if self.target.is_empty() {
+            return None;
+        }
+        self.sessions
+            .iter()
+            .filter(|session| self.active != Some(session.id))
+            .filter(|session| !matches!(session.identity, IdentityGate::Pending { .. }))
+            .filter(|session| {
+                let lan_ip = (!session.peer.ip().is_loopback()).then_some(session.peer.ip());
+                !self
+                    .target
+                    .match_peer(TargetPeer {
+                        client_id: session
+                            .hello
+                            .as_ref()
+                            .map(|hello| hello.client_id.as_str()),
+                        serial: session.serial.as_deref(),
+                        lan_ip,
+                    })
+                    .is_target
+            })
+            .min_by_key(|session| session.connected_at)
+            .map(|session| session.id)
     }
 
     fn on_frame(&mut self, id: u64, frame: prost::bytes::Bytes) -> Result<(), ConnectError> {
@@ -991,6 +1080,7 @@ impl TcpStreamer {
 /// 一次 `next()` 里任一就绪的事件。
 enum Event {
     Accept(usize, io::Result<(TcpStream, SocketAddr)>),
+    Handshake(Option<HandshakeDone>),
     Frame(u64, Option<io::Result<prost::bytes::Bytes>>),
     Deadline,
 }

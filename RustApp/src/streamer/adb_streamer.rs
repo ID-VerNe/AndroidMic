@@ -13,7 +13,7 @@ use crate::{
 
 use super::{
     AudioStream, ConnectError, StreamerTrait, TransportPath,
-    auto_streamer::wake_if_due,
+    auto_streamer::{note_once, wake_if_due},
     tcp_streamer::{MAX_SESSIONS, ReversePortMap, TcpStreamer},
 };
 
@@ -488,18 +488,22 @@ fn spawn_device_watch(
         let mut present = initially_present;
         // 当前已建立 tunnel 的 (serial, port)。
         let mut tunneled: Vec<(String, u16)> = Vec::new();
+        // 已经清理过旧 tunnel 的非目标设备，避免每 2s 重复执行 adb reverse。
+        let mut cleaned: Vec<String> = Vec::new();
         let mut wake_note = None;
+        let mut tunnel_note = None;
 
         loop {
             tokio::time::sleep(DEVICE_POLL_INTERVAL).await;
 
-            let devices = match get_connected_devices().await {
-                Ok(devices) => target.adb_serials_to_tunnel(&devices),
+            let all_devices = match get_connected_devices().await {
+                Ok(devices) => devices,
                 Err(e) => {
                     warn!("adb device poll failed: {e}");
                     continue;
                 }
             };
+            let devices = target.adb_serials_to_tunnel(&all_devices);
             let assignments = {
                 let Ok(mut map) = ports.lock() else {
                     continue;
@@ -532,14 +536,47 @@ fn spawn_device_watch(
                 }
             }
 
+            // 非目标设备上一次运行可能留下 tunnel；清理一次，防止它拨进
+            // 一条已经不属于它的 lane。
+            for serial in all_devices
+                .iter()
+                .filter(|serial| !devices.contains(serial))
+            {
+                if cleaned.contains(serial) {
+                    continue;
+                }
+                remove_port_tunnels(serial, &lane_ports).await;
+                cleaned.push(serial.clone());
+            }
+            cleaned.retain(|serial| {
+                all_devices.contains(serial) && !devices.contains(serial)
+            });
+
             let mut established = Vec::new();
             for (serial, port) in &assignments {
                 let already = tunneled
                     .iter()
                     .any(|(known, known_port)| known == serial && known_port == port);
                 if already {
-                    established.push((serial.clone(), *port));
-                    continue;
+                    // `adb kill-server` / tunnel GC 会把映射弄丢而设备仍在；
+                    // 只信设备列表会永远不重建。
+                    match reverse_mapping_present(serial, *port).await {
+                        Ok(true) => {
+                            established.push((serial.clone(), *port));
+                            continue;
+                        }
+                        Ok(false) => {
+                            info!("adb reverse tunnel missing for {serial}:{port}; rebuilding")
+                        }
+                        Err(e) => {
+                            note_once(
+                                &mut tunnel_note,
+                                format!("can't read the adb reverse tunnel of {serial}: {e}"),
+                            );
+                            established.push((serial.clone(), *port));
+                            continue;
+                        }
+                    }
                 }
 
                 info!("adb device selected: {serial} on port {port}");
@@ -590,15 +627,20 @@ pub async fn new(
 
     if present {
         let lane_ports = ports.lock().map(|map| map.lane_ports()).unwrap_or_default();
-        for (serial, device_port) in &assignments {
-            ensure_reverse_proxy(serial, *device_port).await?;
-            remove_other_lane_tunnels(serial, *device_port, &lane_ports).await;
-        }
         let mut note = None;
         for (serial, device_port) in &assignments {
-            // explicit ADB mode used to wake on every Connect; keep the
-            // process-wide backoff so it obeys the same floor
-            wake_if_due(serial, None, *device_port, &mut note).await;
+            match ensure_reverse_proxy(serial, *device_port).await {
+                Ok(()) => {
+                    remove_other_lane_tunnels(serial, *device_port, &lane_ports).await;
+                    // explicit ADB mode used to wake on every Connect; keep the
+                    // process-wide backoff so it obeys the same floor
+                    wake_if_due(serial, None, *device_port, &mut note).await;
+                }
+                // 一台设备失败不应拖垮其它设备；watcher 会在下一 tick 重试。
+                Err(e) => warn!(
+                    "can't create adb reverse proxy for {serial}:{device_port}: {e}"
+                ),
+            }
         }
     } else {
         info!("no matching adb device at startup, waiting for one on port {port}");
