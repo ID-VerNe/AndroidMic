@@ -112,3 +112,7 @@ update_restart_note = L'installation ferme l'application et la redémarre automa
 mix_mode = Mixage multi-micros
 mix_mode_enabled = Activer le mixage multi-micros (expérimental)
 mix_mode_hint = Mixe jusqu'à deux téléphones compatibles horodatage. Désactivé, un seul téléphone émet et les autres restent en attente.
+mix_devices = Appareils mixés
+mix_devices_hint = Sélectionnez jusqu'à 2 téléphones. Sans sélection, ils sont choisis automatiquement.
+mix_devices_empty = Aucun téléphone mixable (l'application doit être à jour et connectée).
+mix_mute = Muet

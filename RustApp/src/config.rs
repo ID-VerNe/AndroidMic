@@ -57,6 +57,19 @@ pub struct Config {
     /// 直到达到混音路数上限；关闭时保持单活跃 hot standby。
     #[serde(default)]
     pub mix_mode: bool,
+
+    /// 用户显式勾选参与混音的客户端 `client_id`，按勾选顺序决定混音顺序。
+    /// 空列表表示自动选择（按目标优先级 / 先到先得）。
+    #[serde(default)]
+    pub mix_clients: Vec<String>,
+
+    /// 每路混音增益（`client_id -> gain`），缺省 1.0。
+    #[serde(default)]
+    pub mix_gains: HashMap<String, f32>,
+
+    /// 静音的 `client_id` 集合。
+    #[serde(default)]
+    pub mix_mutes: Vec<String>,
 }
 
 /// 连接目标配置。
@@ -442,6 +455,9 @@ impl Default for Config {
             on_demand_capture: Default::default(),
             connection_target: Default::default(),
             mix_mode: false,
+            mix_clients: Vec::new(),
+            mix_gains: HashMap::new(),
+            mix_mutes: Vec::new(),
         }
     }
 }

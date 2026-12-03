@@ -1,5 +1,5 @@
 #![allow(clippy::needless_range_loop)]
-use std::time::Duration;
+use std::{collections::HashMap, time::Duration};
 
 use byteorder::{ByteOrder, NativeEndian, WriteBytesExt};
 use cpal::traits::StreamTrait;
@@ -35,6 +35,12 @@ pub struct AudioProcessParams {
     pub speex_dereverb_level: f32,
     /// 多路混音模式；开启后 TcpStreamer 维护多条 lane 而不是单一活跃会话。
     pub mix_mode: bool,
+    /// 用户显式勾选的混音客户端 `client_id`，空表示自动选择。
+    pub mix_clients: Vec<String>,
+    /// 每路混音增益（`client_id -> gain`）。
+    pub mix_gains: HashMap<String, f32>,
+    /// 静音的 `client_id` 集合。
+    pub mix_mutes: Vec<String>,
 }
 
 impl AudioProcessParams {
@@ -52,6 +58,9 @@ impl AudioProcessParams {
             speex_dereverb_enabled: config.speex_dereverb_enabled,
             speex_dereverb_level: config.speex_dereverb_level,
             mix_mode: config.mix_mode,
+            mix_clients: config.mix_clients,
+            mix_gains: config.mix_gains,
+            mix_mutes: config.mix_mutes,
         }
     }
 

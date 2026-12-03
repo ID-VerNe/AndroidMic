@@ -122,3 +122,7 @@ update_restart_note = Installing closes the app and restarts it automatically.
 mix_mode = Multi-mic mixing
 mix_mode_enabled = Enable multi-mic mixing (experimental)
 mix_mode_hint = Mixes up to two phones that report capture timestamps. When off, only one phone is active and the others stay on hot standby.
+mix_devices = Mixing devices
+mix_devices_hint = Select up to 2 phones. When none are selected, phones are chosen automatically.
+mix_devices_empty = No mixable phones yet (the app must be up to date and connected).
+mix_mute = Mute

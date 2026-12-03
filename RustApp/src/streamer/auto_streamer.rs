@@ -580,6 +580,15 @@ impl StreamerTrait for AutoStreamer {
         self.tcp_streamer.set_capture_degraded(degraded)
     }
 
+    fn set_mix_settings(
+        &mut self,
+        clients: Vec<String>,
+        gains: HashMap<String, f32>,
+        mutes: Vec<String>,
+    ) {
+        self.tcp_streamer.set_mix_settings(clients, gains, mutes)
+    }
+
     fn status(&self) -> StreamerMsg {
         if self.tcp_streamer.is_streaming() {
             StreamerMsg::Connected {

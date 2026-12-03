@@ -122,3 +122,7 @@ update_restart_note = 安装会退出应用，完成后自动重启。
 mix_mode = 多麦克风混音
 mix_mode_enabled = 启用多麦克风混音（实验）
 mix_mode_hint = 最多混合两路带采集时间戳的手机；关闭时只有一台手机出声，其余保持热备。
+mix_devices = 参与混音的设备
+mix_devices_hint = 最多勾选 2 台；未勾选时按连接顺序自动选择。
+mix_devices_empty = 暂无可混音设备（手机端需为新版并已完成连接）。
+mix_mute = 静音
