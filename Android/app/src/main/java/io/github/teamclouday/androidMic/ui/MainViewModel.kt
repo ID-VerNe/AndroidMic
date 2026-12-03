@@ -73,6 +73,7 @@ class MainViewModel : ViewModel() {
     /** 只有正式渠道参与 GitHub Release 更新。 */
     val updateSupported: Boolean = AppUpdater.isSupportedChannel(appContext)
     val updatePhase = mutableStateOf<UpdatePhase>(UpdatePhase.Idle)
+    private var updateCheckInFlight = false
 
     private var autoConnectJob: Job? = null
     private var autoAttempt: CompletableDeferred<Boolean>? = null
@@ -112,14 +113,23 @@ class MainViewModel : ViewModel() {
     }
 
     private fun checkForUpdates(silent: Boolean) {
-        if (!updateSupported) return
+        if (!updateSupported || updateCheckInFlight) return
 
         val previous = updatePhase.value
         if (previous is UpdatePhase.Checking || previous is UpdatePhase.Downloading) return
 
-        updatePhase.value = UpdatePhase.Checking
+        updateCheckInFlight = true
+        // 静默检查不改变界面状态，避免启动 10 秒后闪一下“正在检查”。
+        if (!silent) {
+            updatePhase.value = UpdatePhase.Checking
+        }
         viewModelScope.launch {
-            when (val result = AppUpdater.check(appContext)) {
+            val result = try {
+                AppUpdater.check(appContext)
+            } finally {
+                updateCheckInFlight = false
+            }
+            when (result) {
                 is AppUpdater.CheckResult.Available -> {
                     updatePhase.value = UpdatePhase.Available(result.manifest)
                 }

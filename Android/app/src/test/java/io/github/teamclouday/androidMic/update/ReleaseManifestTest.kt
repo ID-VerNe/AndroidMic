@@ -1,8 +1,10 @@
 package io.github.teamclouday.androidMic.update
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.security.MessageDigest
 
@@ -93,6 +95,16 @@ class ReleaseManifestTest {
         assertEquals(30000, versionCodeFromName("3.0.0"))
         assertNull(versionCodeFromName("2.2"))
         assertNull(versionCodeFromName("2.2.x"))
+    }
+
+    @Test
+    fun comparesVersionCodeStrictly() {
+        assertTrue(isNewerVersion(20214, 20213L))
+        // 同版本不算更新，避免重复下载同一个 APK。
+        assertFalse(isNewerVersion(20213, 20213L))
+        assertFalse(isNewerVersion(20213, 20214L))
+        // 已安装版本用 Long 保存，远端 Int 不能溢出比较。
+        assertFalse(isNewerVersion(20213, 2_147_483_648L))
     }
 
     @Test

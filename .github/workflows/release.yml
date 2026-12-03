@@ -25,6 +25,10 @@ jobs:
         id: get_version
         run: |
           VERSION=$(grep '^version' ./RustApp/Cargo.toml | head -n 1 | awk -F '"' '{print $2}')
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "仅支持三段式正式版本号，当前为：$VERSION"
+            exit 1
+          fi
           IFS='.' read -r MAJOR MINOR PATCH <<< "$VERSION"
           PATCH=${PATCH%%-*}
           VERSION_CODE=$((10#$MAJOR * 10000 + 10#$MINOR * 100 + 10#$PATCH))
@@ -193,6 +197,8 @@ jobs:
     name: Create GitHub Release
     needs: [build-app, build-android, get-version]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout code
@@ -214,9 +220,10 @@ jobs:
           VERSION_CODE="${{ needs.get-version.outputs.version_code }}"
 
           APK=$(find all-artifacts -maxdepth 1 -name "AndroidMic_${VERSION}.apk" | head -n 1)
-          WIN=$(find all-artifacts -maxdepth 1 -iname "*x64*setup.exe" | head -n 1)
+          # 优先匹配 x64 的 setup.exe；cargo-packager 命名变化时退回任意 x64 exe。
+          WIN=$(find all-artifacts -maxdepth 1 -iname "*setup.exe" \( -iname "*x64*" -o -iname "*x86_64*" \) | head -n 1)
           if [ -z "$WIN" ]; then
-            WIN=$(find all-artifacts -maxdepth 1 -iname "*x86_64*setup.exe" | head -n 1)
+            WIN=$(find all-artifacts -maxdepth 1 \( -iname "*x86_64*.exe" -o -iname "*x64*.exe" \) | head -n 1)
           fi
 
           if [ -z "$APK" ] || [ -z "$WIN" ]; then

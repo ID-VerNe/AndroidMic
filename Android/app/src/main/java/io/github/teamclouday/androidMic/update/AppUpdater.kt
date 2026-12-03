@@ -71,7 +71,7 @@ object AppUpdater {
         try {
             val installedCode = installedVersionCode(context)
             val manifest = parseManifest(fetchText(MANIFEST_URL, MANIFEST_MAX_BYTES))
-            if (manifest.versionCode > installedCode) {
+            if (isNewerVersion(manifest.versionCode, installedCode)) {
                 CheckResult.Available(manifest)
             } else {
                 CheckResult.UpToDate
@@ -90,9 +90,12 @@ object AppUpdater {
                 if (!dir.exists() && !dir.mkdirs()) {
                     throw IOException("无法创建更新目录")
                 }
-                // 上一轮中断留下的临时文件
-                dir.listFiles { file -> file.name.endsWith(".part") }
-                    ?.forEach { it.delete() }
+                // 上一轮中断留下的临时文件和旧版本 APK
+                dir.listFiles { file ->
+                    file.name.endsWith(".part") ||
+                        (file.extension.equals("apk", ignoreCase = true) &&
+                            file.name != manifest.android.name)
+                }?.forEach { it.delete() }
 
                 val encodedName = URLEncoder.encode(manifest.android.name, "UTF-8")
                     .replace("+", "%20")
@@ -165,6 +168,11 @@ object AppUpdater {
     }
 
     internal fun downloadTo(url: String, asset: ReleaseAsset, dir: File): File {
+        // 清单解析已经校验过，这里再挡一次，避免内部调用绕过校验。
+        if (!isBareApkName(asset.name)) {
+            throw IOException("APK 文件名无效：${asset.name}")
+        }
+
         val part = File(dir, "${asset.name}.part")
         val target = File(dir, asset.name)
         val digest = MessageDigest.getInstance("SHA-256")

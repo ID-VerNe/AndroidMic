@@ -72,6 +72,11 @@ fun versionCodeFromName(version: String): Int? {
     return code.takeIf { it in 1..Int.MAX_VALUE.toLong() }?.toInt()
 }
 
+/** 远端 versionCode 必须严格大于已安装版本。 */
+fun isNewerVersion(remoteCode: Int, installedCode: Long): Boolean {
+    return remoteCode.toLong() > installedCode
+}
+
 /** 资产名只能是纯文件名，避免路径穿越。 */
 fun isBareApkName(name: String): Boolean {
     if (name.isEmpty() || name == "." || name == "..") return false
