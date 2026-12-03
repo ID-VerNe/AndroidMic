@@ -11,6 +11,7 @@ use crate::{
 
 mod chunked_ring_buffer;
 pub mod denoise_rnnoise;
+pub mod mixer;
 pub mod player;
 pub mod playout;
 mod postprocessing;
@@ -32,6 +33,8 @@ pub struct AudioProcessParams {
     pub speex_agc_target: u32,
     pub speex_dereverb_enabled: bool,
     pub speex_dereverb_level: f32,
+    /// 多路混音模式；开启后 TcpStreamer 维护多条 lane 而不是单一活跃会话。
+    pub mix_mode: bool,
 }
 
 impl AudioProcessParams {
@@ -48,6 +51,7 @@ impl AudioProcessParams {
             speex_agc_target: config.speex_agc_target,
             speex_dereverb_enabled: config.speex_dereverb_enabled,
             speex_dereverb_level: config.speex_dereverb_level,
+            mix_mode: config.mix_mode,
         }
     }
 

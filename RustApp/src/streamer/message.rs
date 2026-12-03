@@ -9,6 +9,14 @@ pub struct AudioPacketMessage {
     pub channel_count: u32,
     #[prost(uint32, tag = "4")]
     pub audio_format: u32,
+    /// 以下字段只在多路混音时使用，旧手机不填（默认 0），旧 PC 忽略。
+    ///
+    /// 同一连接内单调递增的音频包序号
+    #[prost(uint64, tag = "5")]
+    pub seq: u64,
+    /// 采集侧单调时钟时间戳（纳秒）
+    #[prost(uint64, tag = "6")]
+    pub capture_ts_ns: u64,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct AudioPacketMessageOrdered {

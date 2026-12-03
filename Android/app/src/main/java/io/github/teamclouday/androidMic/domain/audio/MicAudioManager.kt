@@ -13,6 +13,7 @@ import android.media.audiofx.AutomaticGainControl
 import android.media.audiofx.NoiseSuppressor
 import android.os.Build
 import android.os.Process
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
 import io.github.teamclouday.androidMic.domain.service.AudioPacket
@@ -213,6 +214,8 @@ class MicAudioManager(
                         delay(RECORD_DELAY_MS)
                         continue
                     }
+                    // 尽量贴近 read 返回时刻，缩小时间戳与真实采集边界的偏差。
+                    val captureTsNs = SystemClock.elapsedRealtimeNanos()
 
                     // legacy PC (no on-demand handshake): keep reading the mic and fill silence
                     // while muted, exactly like the pre-on-demand behaviour
@@ -225,7 +228,8 @@ class MicAudioManager(
                             buffer = packetBuffer,
                             sampleRate = sampleRate,
                             audioFormat = audioFormat,
-                            channelCount = channelCount
+                            channelCount = channelCount,
+                            captureTsNs = captureTsNs,
                         )
                     )
                 } else {
@@ -429,7 +433,8 @@ class MicAudioManager(
             buffer = buf,
             sampleRate = sampleRate,
             audioFormat = audioFormat,
-            channelCount = channelCount
+            channelCount = channelCount,
+            captureTsNs = SystemClock.elapsedRealtimeNanos(),
         )
     }
 

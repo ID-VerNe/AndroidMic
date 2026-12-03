@@ -52,6 +52,11 @@ pub struct Config {
     /// 目标手机锁定。空列表保持现有的“任意手机”行为。
     #[serde(default)]
     pub connection_target: ConnectionTargetConfig,
+
+    /// 多路混音（实验）。开启后所有支持时间戳的在线手机会同时参与输出，
+    /// 直到达到混音路数上限；关闭时保持单活跃 hot standby。
+    #[serde(default)]
+    pub mix_mode: bool,
 }
 
 /// 连接目标配置。
@@ -436,6 +441,7 @@ impl Default for Config {
             tcp_keepalive: Default::default(),
             on_demand_capture: Default::default(),
             connection_target: Default::default(),
+            mix_mode: false,
         }
     }
 }

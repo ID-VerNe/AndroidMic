@@ -505,6 +505,19 @@ pub fn settings_window(app: &AppState) -> Element<'_, ConfigMsg> {
             )
             .push(
                 settings::section()
+                    .title(fl!("mix_mode"))
+                    .add(
+                        row()
+                            .width(Length::Fill)
+                            .align_y(Vertical::Center)
+                            .push(text(fl!("mix_mode_enabled")))
+                            .push(horizontal_space())
+                            .push(toggler(config.mix_mode).on_toggle(ConfigMsg::MixMode)),
+                    )
+                    .add(text::caption(fl!("mix_mode_hint"))),
+            )
+            .push(
+                settings::section()
                     .title(fl!("denoise"))
                     .add(
                         row()

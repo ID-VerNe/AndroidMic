@@ -28,6 +28,9 @@ sealed interface CaptureMessage {
         /** capability bit 0: on-demand capture supported by the phone */
         const val CAPABILITY_ON_DEMAND = 1
 
+        /** capability bit 1: 音频包携带 seq 与采集时间戳，可参与多路混音 */
+        const val CAPABILITY_TIMESTAMPED_AUDIO = 2
+
         /** 身份帧魔数，与 PC 端 `IDENTITY_MAGIC` 保持一致 */
         val IDENTITY_MAGIC = byteArrayOf(0x41, 0x4D, 0x49, 0x44) // "AMID"
 
@@ -140,6 +143,9 @@ fun readBigEndianU32(bytes: ByteArray, offset: Int = 0): Int =
 fun buildCaptureHelloAck(nonce: Int): Messages.CaptureHelloAck =
     Messages.CaptureHelloAck.newBuilder()
         .setProtocolVersion(CaptureMessage.PROTOCOL_VERSION)
-        .setCapabilities(CaptureMessage.CAPABILITY_ON_DEMAND)
+        .setCapabilities(
+            CaptureMessage.CAPABILITY_ON_DEMAND or
+                CaptureMessage.CAPABILITY_TIMESTAMPED_AUDIO
+        )
         .setNonce(nonce)
         .build()

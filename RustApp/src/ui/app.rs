@@ -1357,6 +1357,10 @@ impl Application for AppState {
                     self.config.update(|c| c.amplify_value = amplify_value);
                     return self.update_audio_stream();
                 }
+                ConfigMsg::MixMode(mix_mode) => {
+                    self.config.update(|c| c.mix_mode = mix_mode);
+                    return self.update_audio_stream();
+                }
                 ConfigMsg::TargetLatency(target_latency_ms) => {
                     self.config
                         .update(|c| c.target_latency_ms = target_latency_ms);
@@ -1480,9 +1484,7 @@ impl Application for AppState {
                         let setup = setup.clone();
                         let result = std::env::current_exe()
                             .map_err(|e| format!("无法定位当前程序：{e}"))
-                            .and_then(|exe| {
-                                crate::update::updater::launch_installer(&setup, &exe)
-                            });
+                            .and_then(|exe| crate::update::updater::launch_installer(&setup, &exe));
                         match result {
                             Ok(()) => {
                                 return Task::done(cosmic::Action::App(AppMsg::Exit));
