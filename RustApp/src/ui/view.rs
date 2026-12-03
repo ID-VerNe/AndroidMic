@@ -8,8 +8,8 @@ use cosmic::{
         widget::{pick_list, text_input},
     },
     widget::{
-        self, about::About, button, canvas, column, container, context_menu, horizontal_space,
-        markdown, menu, radio, row, scrollable, settings, text, toggler, tooltip,
+        self, about::About, button, canvas, checkbox, column, container, context_menu,
+        horizontal_space, markdown, menu, radio, row, scrollable, settings, text, toggler, tooltip,
     },
 };
 use cpal::traits::DeviceTrait;
@@ -514,7 +514,73 @@ pub fn settings_window(app: &AppState) -> Element<'_, ConfigMsg> {
                             .push(horizontal_space())
                             .push(toggler(config.mix_mode).on_toggle(ConfigMsg::MixMode)),
                     )
-                    .add(text::caption(fl!("mix_mode_hint"))),
+                    .add(text::caption(fl!("mix_mode_hint")))
+                    .add_maybe(config.mix_mode.then(|| {
+                        let mut devices = column().width(Length::Fill).spacing(8);
+                        devices = devices.push(text(fl!("mix_devices")));
+                        if app.mix_devices.is_empty() {
+                            devices = devices.push(text::caption(fl!("mix_devices_empty")));
+                        }
+                        for device in &app.mix_devices {
+                            let selected = config.mix_clients.contains(&device.client_id);
+                            // 自动模式下没有显式勾选，但正在混音的设备也要能调音量。
+                            let controllable = selected || device.in_mix;
+                            let toggle_id = device.client_id.clone();
+                            let mut device_row = row()
+                                .width(Length::Fill)
+                                .align_y(Vertical::Center)
+                                .spacing(10)
+                                .push(checkbox(device.name.clone(), selected).on_toggle(
+                                    move |checked| ConfigMsg::MixClientToggle {
+                                        client_id: toggle_id.clone(),
+                                        selected: checked,
+                                    },
+                                ))
+                                .push(text::caption(if !device.online {
+                                    fl!("mix_device_offline")
+                                } else if device.transport_hint == "usb" {
+                                    fl!("path_usb")
+                                } else {
+                                    "Wi-Fi".to_string()
+                                }));
+                            if controllable {
+                                let gain = config
+                                    .mix_gains
+                                    .get(&device.client_id)
+                                    .copied()
+                                    .unwrap_or(1.0);
+                                let gain_id = device.client_id.clone();
+                                let commit_id = device.client_id.clone();
+                                let muted = config.mix_mutes.contains(&device.client_id);
+                                let mute_id = device.client_id.clone();
+                                device_row =
+                                    device_row
+                                        .push(
+                                            widget::slider(0.0..=2.0, gain, move |value| {
+                                                ConfigMsg::MixGain {
+                                                    client_id: gain_id.clone(),
+                                                    gain: value,
+                                                }
+                                            })
+                                            .step(0.05f32)
+                                            .width(Length::Fill)
+                                            .on_release(ConfigMsg::MixGainCommit {
+                                                client_id: commit_id,
+                                                gain,
+                                            }),
+                                        )
+                                        .push(text(format!("{:3.0}%", gain * 100.0)))
+                                        .push(checkbox(fl!("mix_mute"), muted).on_toggle(
+                                            move |checked| ConfigMsg::MixMuteToggle {
+                                                client_id: mute_id.clone(),
+                                                muted: checked,
+                                            },
+                                        ));
+                            }
+                            devices = devices.push(device_row);
+                        }
+                        devices.push(text::caption(fl!("mix_devices_hint")))
+                    })),
             )
             .push(
                 settings::section()

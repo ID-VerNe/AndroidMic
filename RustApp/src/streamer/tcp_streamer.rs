@@ -23,7 +23,8 @@ use crate::{
     },
     config::{ConnectionMode, ConnectionTargetConfig, TargetPeer, TcpKeepaliveConfig},
     streamer::{
-        CHECK_1, CHECK_2, CaptureLinkStatus, ClientInfo, StreamerMsg, WriteError,
+        CHECK_1, CHECK_2, CaptureLinkStatus, ClientInfo, MIX_MAX_LANES, MixDevice, StreamerMsg,
+        WriteError,
         message::{
             CaptureControl, CaptureEnvelope, CaptureHello, CaptureHelloAck, CaptureReject,
             ClientHello, IdentityRequest, RejectReason, capture_envelope::Payload,
@@ -42,8 +43,6 @@ const CAPTURE_PROTOCOL_VERSION: u32 = 1;
 const CAPABILITIES_ON_DEMAND: u32 = 1;
 /// Capability bit1: 音频包携带 seq 与采集时间戳，可参与多路混音。
 const CAPABILITIES_TIMESTAMPED_AUDIO: u32 = 2;
-/// 混音模式同时参与的最大路数（P1 MVP）。
-const MIX_MAX_LANES: usize = 2;
 /// How long the PC waits for a matching `CaptureHelloAck` before treating the
 /// peer as a legacy always-on phone.
 const ACK_TIMEOUT: Duration = Duration::from_millis(800);
@@ -265,6 +264,15 @@ pub struct TcpStreamer {
     next_mix: Instant,
     /// 上一次实际混音的时间，用于按流逝时间生成帧数。
     last_mix: Instant,
+    /// 用户勾选参与混音的 `client_id`（按勾选顺序）；空表示自动选择。
+    mix_clients: Vec<String>,
+    /// 每路混音增益（`client_id -> gain`），缺省 1.0。
+    mix_gains: std::collections::HashMap<String, f32>,
+    /// 静音的 `client_id` 集合。
+    mix_mutes: Vec<String>,
+    /// 上一次上报给 UI 的可混音设备列表，用于去重；`None` 表示还没推送过
+    /// （新 streamer 的首次空列表也要推送，否则 UI 会保留旧设备）。
+    last_mix_devices: Option<Vec<MixDevice>>,
 }
 
 /// 一次后台 CHECK 握手的结果。`stream` 为 `None` 表示握手失败/超时。
@@ -342,6 +350,16 @@ pub async fn new(
     let (handshake_tx, handshake_rx) = unbounded_channel();
 
     let mix_mode = stream_config.audio_params.mix_mode;
+    let mix_clients = stream_config.audio_params.mix_clients.clone();
+    let mix_gains = stream_config.audio_params.mix_gains.clone();
+    let mix_mutes = stream_config.audio_params.mix_mutes.clone();
+    if mix_mode {
+        info!(
+            "mix mode enabled (max {} lanes, {} selected client(s))",
+            MIX_MAX_LANES,
+            mix_clients.len()
+        );
+    }
     let mix_channels = stream_config
         .audio_params
         .target_format
@@ -377,6 +395,10 @@ pub async fn new(
         mixer: Mixer::new(mix_channels, mix_rate),
         next_mix: Instant::now() + Duration::from_millis(MIX_TICK_MS),
         last_mix: Instant::now(),
+        mix_clients,
+        mix_gains,
+        mix_mutes,
+        last_mix_devices: None,
     })
 }
 
@@ -512,6 +534,11 @@ impl TcpStreamer {
                     connected_at: session.connected_at,
                     resolved: !matches!(session.identity, IdentityGate::Pending { .. }),
                     target_rank: matched.rank,
+                    client_id: session
+                        .hello
+                        .as_ref()
+                        .map(|hello| hello.client_id.clone())
+                        .filter(|client_id| !client_id.is_empty()),
                 }
             })
             .collect();
@@ -609,12 +636,14 @@ impl TcpStreamer {
     }
 
     /// 同步混音 lane：在已判定身份、已 link 且声明了时间戳能力的会话里，
-    /// 按目标优先级（与单活跃选主一致）取最多 `MIX_MAX_LANES` 路。
+    /// 优先按用户勾选顺序（`mix_clients`）选路；未勾选时按目标优先级
+    /// （与单活跃选主一致）取最多 `MIX_MAX_LANES` 路。
     fn refresh_mix_lanes(&mut self) {
         if !self.mix_mode {
             if !self.mixer.is_empty() {
                 self.mixer.clear();
             }
+            self.refresh_mix_devices();
             return;
         }
 
@@ -636,11 +665,16 @@ impl TcpStreamer {
                     connected_at: session.connected_at,
                     resolved: true,
                     target_rank: matched.rank,
+                    client_id: session
+                        .hello
+                        .as_ref()
+                        .map(|hello| hello.client_id.clone())
+                        .filter(|client_id| !client_id.is_empty()),
                 }
             })
             .collect();
 
-        let ids = select_mix_lane_ids(&self.target, &candidates);
+        let ids = select_mix_lane_ids(&self.target, &self.mix_clients, &candidates);
 
         let was_empty = self.mixer.is_empty();
         let existing: Vec<u64> = self.mixer.lane_ids().collect();
@@ -654,11 +688,105 @@ impl TcpStreamer {
             if !self.mixer.has_lane(id) {
                 info!("session {id} -> mixer lane added");
             }
-            self.mixer.ensure_lane(id);
+            // 每路音量/静音按 client_id 应用；先取出再借 lane，避免借用冲突。
+            let client_id = candidates
+                .iter()
+                .find(|candidate| candidate.id == id)
+                .and_then(|candidate| candidate.client_id.as_deref());
+            let gain = client_id
+                .and_then(|client_id| self.mix_gains.get(client_id))
+                .copied()
+                .unwrap_or(1.0);
+            let muted = client_id
+                .is_some_and(|client_id| self.mix_mutes.iter().any(|muted| muted == client_id));
+            let lane = self.mixer.ensure_lane(id);
+            lane.set_gain(gain);
+            lane.set_muted(muted);
         }
         if was_empty && !self.mixer.is_empty() {
             // 混音刚启用：从当下开始计时，避免首帧按历史流逝时间一次灌入一大段。
             self.last_mix = Instant::now();
+        }
+        self.refresh_mix_devices();
+    }
+
+    /// 是否由混音器决定输出。
+    ///
+    /// 显式勾选时即使 lane 为空也由混音器决定（选中设备离线即静音）；自动模式
+    /// 下 lane 为空才回退单活跃，避免没有任何支持时间戳的手机时断音。
+    fn mix_active(&self) -> bool {
+        self.mix_mode && (!self.mixer.is_empty() || !self.mix_clients.is_empty())
+    }
+
+    /// 把在线且支持混音的手机列表同步给 UI；集合或 lane 状态变化时才上报，
+    /// 避免每个音频帧都推消息。
+    ///
+    /// 用户已勾选但当前离线/不可混音的设备会以 `online = false` 的占位项补上，
+    /// 否则它既不在列表里、又让 `mix_active` 保持静音，用户无法取消勾选。
+    fn refresh_mix_devices(&mut self) {
+        let mut devices: Vec<MixDevice> = if self.mix_mode {
+            self.sessions
+                .iter()
+                .filter(|session| !matches!(session.identity, IdentityGate::Pending { .. }))
+                .filter(|session| session.capabilities & CAPABILITIES_TIMESTAMPED_AUDIO != 0)
+                .filter_map(|session| {
+                    let hello = session.hello.as_ref()?;
+                    if hello.client_id.is_empty() {
+                        return None;
+                    }
+                    let name = if hello.name.is_empty() {
+                        match (session.serial.as_deref(), session_lan_ip(session)) {
+                            (_, Some(ip)) => ip.to_string(),
+                            (Some(serial), None) => format!("USB {serial}"),
+                            (None, None) => "Unknown phone".to_string(),
+                        }
+                    } else {
+                        hello.name.clone()
+                    };
+                    let transport_hint = if hello.transport_hint.is_empty() {
+                        if session.peer.ip().is_loopback() {
+                            "usb".to_string()
+                        } else {
+                            "lan".to_string()
+                        }
+                    } else {
+                        hello.transport_hint.clone()
+                    };
+                    Some(MixDevice {
+                        client_id: hello.client_id.clone(),
+                        name,
+                        transport_hint,
+                        in_mix: self.mixer.has_lane(session.id),
+                        online: true,
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        if self.mix_mode {
+            for client_id in &self.mix_clients {
+                if devices.iter().any(|device| &device.client_id == client_id) {
+                    continue;
+                }
+                // 离线占位：名字用 client_id 前缀，UI 会标注“未连接”。
+                devices.push(MixDevice {
+                    client_id: client_id.clone(),
+                    name: client_id.chars().take(8).collect(),
+                    transport_hint: String::new(),
+                    in_mix: false,
+                    online: false,
+                });
+            }
+        }
+
+        // 排序保证同一集合的每次比较稳定（会话顺序变化不应触发上报）。
+        devices.sort_by(|left, right| left.client_id.cmp(&right.client_id));
+
+        if self.last_mix_devices.as_ref() != Some(&devices) {
+            self.last_mix_devices = Some(devices.clone());
+            self.pending.push_back(StreamerMsg::MixDevices(devices));
         }
     }
 
@@ -670,7 +798,7 @@ impl TcpStreamer {
         }
 
         let active = self.active;
-        let mixing = self.mix_mode && !self.mixer.is_empty();
+        let mix_active = self.mix_active();
         let mix_lanes: Vec<u64> = self.mixer.lane_ids().collect();
         // on-demand 关闭时手机本来就常开采集，混音也按“常开”处理。
         let capture_on = !self.capture_enabled || self.demand || self.degraded;
@@ -680,7 +808,7 @@ impl TcpStreamer {
             if session.capture.state != CaptureLinkStatus::Linked {
                 continue;
             }
-            let want = if mixing {
+            let want = if mix_active {
                 mix_lanes.contains(&session.id) && capture_on
             } else {
                 active == Some(session.id) && capture_on
@@ -1028,8 +1156,9 @@ impl TcpStreamer {
             match session.capture.state {
                 CaptureLinkStatus::Negotiating if ack_matches(&ack, session.capture.nonce) => {
                     info!(
-                        "CaptureHelloAck matched on session {id} (nonce={}), on-demand linked",
-                        ack.nonce
+                        "CaptureHelloAck matched on session {id} (nonce={}, capabilities={:#b}), \
+                         on-demand linked",
+                        ack.nonce, ack.capabilities
                     );
                     session.capture.state = CaptureLinkStatus::Linked;
                     session.capture.ack_deadline = None;
@@ -1073,10 +1202,11 @@ impl TcpStreamer {
         ) {
             return Ok(());
         }
-        let mixing = self.mix_mode && !self.mixer.is_empty();
-        let in_mix = mixing && self.mixer.has_lane(id);
-        if mixing {
+        let mix_active = self.mix_active();
+        let in_mix = mix_active && self.mixer.has_lane(id);
+        if mix_active {
             // 混音模式下只有挂到 lane 的会话出声，其余一律丢弃，避免与主输出双写。
+            // 显式勾选但设备离线时 lane 为空，此处同样丢弃所有直写（保持静音）。
             if !in_mix {
                 return Ok(());
             }
@@ -1305,7 +1435,7 @@ enum Event {
 }
 
 /// 参与活跃选择的一条会话。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ActiveCandidate {
     id: u64,
     connected_at: u64,
@@ -1313,6 +1443,8 @@ struct ActiveCandidate {
     resolved: bool,
     /// 命中的目标候选下标；`None` 表示不是目标。
     target_rank: Option<usize>,
+    /// 手机持久化身份；旧手机（没有 `ClientHello`）为 `None`。
+    client_id: Option<String>,
 }
 
 /// 单活跃选择（纯函数）：
@@ -1348,12 +1480,36 @@ fn pick_active(target: &ConnectionTargetConfig, candidates: &[ActiveCandidate]) 
     None
 }
 
-/// 混音 lane 选择（纯函数）：与单活跃选主一致的目标优先级，最多 `MIX_MAX_LANES` 路。
-/// 目标都不在线且 `fallback_any = false` 时返回空，避免把陌生手机混进来。
+/// 混音 lane 选择（纯函数）：
+/// - `selected` 非空：严格按用户勾选顺序；选中的设备不在线时该路缺席，不自动
+///   混入其他手机；
+/// - `selected` 为空：与单活跃选主一致的目标优先级，最多 `MIX_MAX_LANES` 路；
+///   目标都不在线且 `fallback_any = false` 时返回空，避免把陌生手机混进来。
 fn select_mix_lane_ids(
     target: &ConnectionTargetConfig,
+    selected: &[String],
     candidates: &[ActiveCandidate],
 ) -> Vec<u64> {
+    if !selected.is_empty() {
+        let mut ids: Vec<u64> = Vec::new();
+        for client_id in selected {
+            if ids.len() >= MIX_MAX_LANES {
+                break;
+            }
+            let Some(candidate) = candidates
+                .iter()
+                .find(|candidate| candidate.client_id.as_deref() == Some(client_id.as_str()))
+            else {
+                continue;
+            };
+            // 重复勾选同一台设备时只占一个 lane。
+            if !ids.contains(&candidate.id) {
+                ids.push(candidate.id);
+            }
+        }
+        return ids;
+    }
+
     let ordered_by_arrival = || {
         let mut ordered = candidates.to_vec();
         ordered.sort_unstable_by_key(|candidate| candidate.connected_at);
@@ -1481,6 +1637,11 @@ impl StreamerTrait for TcpStreamer {
         self.stream_config = stream_config;
         self.process_cache.clear();
 
+        // 混音设备选择与每路音量随配置一起刷新（重连/改采样率都会走到这里）。
+        self.mix_clients = self.stream_config.audio_params.mix_clients.clone();
+        self.mix_gains = self.stream_config.audio_params.mix_gains.clone();
+        self.mix_mutes = self.stream_config.audio_params.mix_mutes.clone();
+
         // 采样率/声道或混音开关变化时重建混音器，旧 lane 的缓冲不再适用。
         let mix_mode = self.stream_config.audio_params.mix_mode;
         let channels = self
@@ -1512,6 +1673,19 @@ impl StreamerTrait for TcpStreamer {
 
     fn set_capture_degraded(&mut self, degraded: bool) {
         self.degraded = degraded;
+    }
+
+    fn set_mix_settings(
+        &mut self,
+        clients: Vec<String>,
+        gains: std::collections::HashMap<String, f32>,
+        mutes: Vec<String>,
+    ) {
+        self.mix_clients = clients;
+        self.mix_gains = gains;
+        self.mix_mutes = mutes;
+        // 只重算 lane 与增益，不碰音频输出流。
+        self.refresh_mix_lanes();
     }
 
     fn set_window_visible(&mut self, visible: bool) {
@@ -1570,6 +1744,17 @@ mod tests {
             connected_at,
             resolved,
             target_rank: rank,
+            client_id: None,
+        }
+    }
+
+    fn candidate_with_client(id: u64, connected_at: u64, client_id: &str) -> ActiveCandidate {
+        ActiveCandidate {
+            id,
+            connected_at,
+            resolved: true,
+            target_rank: None,
+            client_id: Some(client_id.to_string()),
         }
     }
 
@@ -1594,7 +1779,7 @@ mod tests {
         ];
 
         assert_eq!(
-            select_mix_lane_ids(&ConnectionTargetConfig::default(), &candidates),
+            select_mix_lane_ids(&ConnectionTargetConfig::default(), &[], &candidates),
             vec![1, 2]
         );
     }
@@ -1612,7 +1797,7 @@ mod tests {
             ..Default::default()
         };
 
-        assert_eq!(select_mix_lane_ids(&config, &candidates), vec![9]);
+        assert_eq!(select_mix_lane_ids(&config, &[], &candidates), vec![9]);
     }
 
     #[test]
@@ -1624,13 +1809,77 @@ mod tests {
             ..Default::default()
         };
 
-        assert!(select_mix_lane_ids(&config, &candidates).is_empty());
+        assert!(select_mix_lane_ids(&config, &[], &candidates).is_empty());
         // fallback_any 打开后回到先到先得。
         let fallback = ConnectionTargetConfig {
             fallback_any: true,
             ..config
         };
-        assert_eq!(select_mix_lane_ids(&fallback, &candidates), vec![1]);
+        assert_eq!(select_mix_lane_ids(&fallback, &[], &candidates), vec![1]);
+    }
+
+    #[test]
+    fn mix_lanes_follow_explicit_selection_order() {
+        let candidates = vec![
+            candidate_with_client(1, 10, "phone-a"),
+            candidate_with_client(2, 20, "phone-b"),
+            candidate_with_client(3, 30, "phone-c"),
+        ];
+        let selected = vec!["phone-c".to_string(), "phone-a".to_string()];
+
+        // 勾选顺序优先于连接先后；未被勾选的 phone-b 不参与。
+        assert_eq!(
+            select_mix_lane_ids(&ConnectionTargetConfig::default(), &selected, &candidates),
+            vec![3, 1]
+        );
+    }
+
+    #[test]
+    fn explicit_selection_does_not_fall_back_when_offline() {
+        let candidates = vec![candidate_with_client(1, 10, "phone-a")];
+        let selected = vec!["phone-gone".to_string()];
+
+        // 用户明确指定的设备不在线：该路静音，不能混入其他手机。
+        assert!(
+            select_mix_lane_ids(&ConnectionTargetConfig::default(), &selected, &candidates)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn explicit_selection_handles_legacy_phones_without_client_id() {
+        let candidates = vec![
+            candidate(1, 10, true, None),
+            candidate_with_client(2, 20, "phone-b"),
+        ];
+        let selected = vec!["phone-b".to_string()];
+
+        // 旧手机没有 client_id，无法被勾选。
+        assert_eq!(
+            select_mix_lane_ids(&ConnectionTargetConfig::default(), &selected, &candidates),
+            vec![2]
+        );
+    }
+
+    #[test]
+    fn explicit_selection_dedupes_and_caps_lanes() {
+        let candidates = vec![
+            candidate_with_client(1, 10, "phone-a"),
+            candidate_with_client(2, 20, "phone-b"),
+            candidate_with_client(3, 30, "phone-c"),
+        ];
+        let selected = vec![
+            "phone-a".to_string(),
+            "phone-a".to_string(),
+            "phone-b".to_string(),
+            "phone-c".to_string(),
+        ];
+
+        // 重复项只占一个 lane，超过上限的勾选被截断。
+        assert_eq!(
+            select_mix_lane_ids(&ConnectionTargetConfig::default(), &selected, &candidates),
+            vec![1, 2]
+        );
     }
 
     #[test]

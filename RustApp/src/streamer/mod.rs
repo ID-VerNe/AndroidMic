@@ -2,7 +2,7 @@ use anyhow::Result;
 use enum_dispatch::enum_dispatch;
 use prost::DecodeError;
 use rtrb::chunks::ChunkError;
-use std::{fmt::Debug, io, time::Duration};
+use std::{collections::HashMap, fmt::Debug, io, time::Duration};
 use tcp_streamer::TcpStreamer;
 use thiserror::Error;
 use udp_streamer::UdpStreamer;
@@ -54,7 +54,8 @@ pub async fn probe_adb_targets(wired_only: bool) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 pub use streamer_runner::{
-    CaptureLinkStatus, ClientInfo, ConnectOption, StreamerCommand, StreamerMsg, TransportPath, sub,
+    CaptureLinkStatus, ClientInfo, ConnectOption, MixDevice, StreamerCommand, StreamerMsg,
+    TransportPath, sub,
 };
 
 use crate::{
@@ -63,6 +64,9 @@ use crate::{
 };
 
 pub const DEFAULT_PC_PORT: u16 = 54345;
+
+/// 混音模式同时参与的最大路数（P1 MVP）。
+pub const MIX_MAX_LANES: usize = 2;
 
 const CHECK_1: &str = "AndroidMic1";
 const CHECK_2: &str = "AndroidMic2";
@@ -121,6 +125,16 @@ trait StreamerTrait {
     /// capture on end-to-end (fail-open); transports without a control channel
     /// ignore this by default.
     fn set_capture_degraded(&mut self, _degraded: bool) {}
+
+    /// 更新混音参与设备与每路音量/静音。只调整 mixer lane，不重建音频输出；
+    /// 不支持混音的传输层忽略。
+    fn set_mix_settings(
+        &mut self,
+        _clients: Vec<String>,
+        _gains: HashMap<String, f32>,
+        _mutes: Vec<String>,
+    ) {
+    }
 }
 #[allow(clippy::enum_variant_names)]
 #[enum_dispatch(StreamerTrait)]

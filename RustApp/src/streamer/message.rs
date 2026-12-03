@@ -47,7 +47,7 @@ pub struct CaptureHello {
     /// 1
     #[prost(uint32, tag = "1")]
     pub protocol_version: u32,
-    /// bit0: on-demand capture
+    /// bit0: on-demand capture; bit1: 带 seq/采集时间戳
     #[prost(uint32, tag = "2")]
     pub capabilities: u32,
     #[prost(uint32, tag = "3")]

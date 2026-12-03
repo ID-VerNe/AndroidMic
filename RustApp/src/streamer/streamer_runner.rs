@@ -6,6 +6,7 @@ use futures::{
     future::{self},
     pin_mut,
 };
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
@@ -143,6 +144,12 @@ pub enum StreamerCommand {
     SetCaptureDemand(bool),
     /// Local probe source degraded/recovered. Degradation forces capture on.
     SetCaptureDegraded(bool),
+    /// 混音设备选择与每路音量/静音。轻量更新，不重建音频输出。
+    SetMixSettings {
+        clients: Vec<String>,
+        gains: HashMap<String, f32>,
+        mutes: Vec<String>,
+    },
     Stop,
 }
 
@@ -170,6 +177,16 @@ impl Debug for StreamerCommand {
                 .field("is_window_visible", is_window_visible)
                 .finish(),
             Self::Stop => write!(f, "Stop"),
+            Self::SetMixSettings {
+                clients,
+                gains,
+                mutes,
+            } => f
+                .debug_struct("SetMixSettings")
+                .field("clients", clients)
+                .field("gains", gains)
+                .field("mutes", mutes)
+                .finish(),
             Self::SetWindowVisible(visible) => write!(f, "SetWindowVisible({visible})"),
             Self::SetCaptureDemand(enabled) => write!(f, "SetCaptureDemand({enabled})"),
             Self::SetCaptureDegraded(degraded) => write!(f, "SetCaptureDegraded({degraded})"),
@@ -178,6 +195,19 @@ impl Debug for StreamerCommand {
 }
 
 /// Streamer -> App
+/// 一台可参与混音的在线手机，或用户已勾选但当前不在线的占位项。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MixDevice {
+    pub client_id: String,
+    pub name: String,
+    /// `usb` / `lan`；离线占位项为空。
+    pub transport_hint: String,
+    /// 当前是否已挂到混音 lane。
+    pub in_mix: bool,
+    /// 是否在线；`false` 表示已勾选但当前不可用（仍可取消勾选）。
+    pub online: bool,
+}
+
 #[derive(Debug, Clone)]
 pub enum StreamerMsg {
     UpdateAudioWave {
@@ -200,6 +230,8 @@ pub enum StreamerMsg {
     Ready(Sender<StreamerCommand>),
     /// On-demand capture negotiation result for the current connection.
     CaptureLink(CaptureLinkStatus),
+    /// 当前在线且支持时间戳混音的手机列表；集合变化时才上报。
+    MixDevices(Vec<MixDevice>),
 }
 
 impl StreamerMsg {
@@ -349,6 +381,13 @@ pub fn sub() -> impl Stream<Item = StreamerMsg> {
                                     AudioStream::new(buff, audio_params, is_window_visible);
 
                                 streamer.reconfigure_stream(stream_config);
+                            }
+                            StreamerCommand::SetMixSettings {
+                                clients,
+                                gains,
+                                mutes,
+                            } => {
+                                streamer.set_mix_settings(clients, gains, mutes);
                             }
                             StreamerCommand::Stop => {
                                 drop(streamer);

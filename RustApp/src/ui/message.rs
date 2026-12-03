@@ -116,6 +116,26 @@ pub enum ConfigMsg {
     OnDemandEndpointInput(String),
     OnDemandEndpointSave,
     MixMode(bool),
+    /// 勾选/取消一台手机参与混音（`client_id`）。
+    MixClientToggle {
+        client_id: String,
+        selected: bool,
+    },
+    /// 调整一路混音增益（拖动中，只更新内存不落盘）。
+    MixGain {
+        client_id: String,
+        gain: f32,
+    },
+    /// 松手后把最终增益写入配置。
+    MixGainCommit {
+        client_id: String,
+        gain: f32,
+    },
+    /// 静音/取消静音一路混音。
+    MixMuteToggle {
+        client_id: String,
+        muted: bool,
+    },
     TargetSelected(TargetChoice),
     TargetFallbackAny(bool),
     TargetLanInput(String),

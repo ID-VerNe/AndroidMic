@@ -41,8 +41,8 @@ use crate::{
     on_demand::{WatcherStream, WatcherUpdate, spawn_watcher},
     single_instance,
     streamer::{
-        self, CaptureLinkStatus, ClientInfo, ConnectOption, DEFAULT_PC_PORT, StreamerCommand,
-        StreamerMsg, TransportPath,
+        self, CaptureLinkStatus, ClientInfo, ConnectOption, DEFAULT_PC_PORT, MIX_MAX_LANES,
+        StreamerCommand, StreamerMsg, TransportPath,
     },
     ui::view::{SCROLLABLE_ID, about_window},
     update::{UpdateCheck, UpdatePhase, UpdateState},
@@ -373,6 +373,8 @@ pub struct AppState {
     pub live_client: Option<ClientInfo>,
     /// 设置页“目标手机”下拉项，由 `adb devices -l` + 最近 LAN 客户端组成。
     pub target_devices: Vec<TargetChoice>,
+    /// 当前在线且支持时间戳混音的手机，由 streamer 推送。
+    pub mix_devices: Vec<crate::streamer::MixDevice>,
     /// 设置页手动输入 LAN 目标的缓冲。
     pub target_lan_input: String,
     /// Last explicitly chosen manual transport, restored when the user leaves
@@ -451,6 +453,26 @@ impl AppState {
         }
     }
 
+    /// 把混音设备选择与每路音量推给 streamer。
+    ///
+    /// 只更新 mixer lane，不走 `update_audio_stream`：后者会重建 cpal 输出流，
+    /// 拖动音量滑杆时会造成明显断音。
+    fn send_mix_settings(&mut self) {
+        let (clients, gains, mutes) = {
+            let config = self.config.data();
+            (
+                config.mix_clients.clone(),
+                config.mix_gains.clone(),
+                config.mix_mutes.clone(),
+            )
+        };
+        self.send_command(StreamerCommand::SetMixSettings {
+            clients,
+            gains,
+            mutes,
+        });
+    }
+
     /// Replay the latest on-demand watcher state onto the command channel.
     /// Called once the streamer sender becomes available, so an update that
     /// arrived before Ready (and would have been dropped by the ready guard)
@@ -500,6 +522,8 @@ impl AppState {
         self.audio_wave.clear();
         self.capture_link = CaptureLinkStatus::Inactive;
         self.capture_cmd_sent = None;
+        // 旧 streamer 的设备列表已经失效，新 streamer 可能不再上报空列表。
+        self.mix_devices.clear();
         self.sync_tray();
     }
 
@@ -662,6 +686,7 @@ impl AppState {
         // The next session starts on a fresh streamer; `connect()` resets this
         // as well, keep both paths identical.
         self.capture_cmd_sent = None;
+        self.mix_devices.clear();
 
         self.sync_tray();
 
@@ -906,6 +931,7 @@ impl Application for AppState {
             live_path: None,
             live_client: None,
             target_devices: initial_target_choices(&config),
+            mix_devices: Vec::new(),
             target_lan_input: String::new(),
             manual_mode: manual_mode_of(config.connection_mode),
             capture_link: CaptureLinkStatus::Inactive,
@@ -1049,6 +1075,7 @@ impl Application for AppState {
                     self.live_client = None;
                     self.audio_stream = None;
                     self.audio_wave.clear();
+                    self.mix_devices.clear();
                     self.sync_tray();
                     return self.add_log(&e);
                 }
@@ -1163,6 +1190,9 @@ impl Application for AppState {
                         }
                         _ => {}
                     }
+                }
+                StreamerMsg::MixDevices(devices) => {
+                    self.mix_devices = devices;
                 }
             },
             AppMsg::OnDemand(update) => match update {
@@ -1360,6 +1390,40 @@ impl Application for AppState {
                 ConfigMsg::MixMode(mix_mode) => {
                     self.config.update(|c| c.mix_mode = mix_mode);
                     return self.update_audio_stream();
+                }
+                ConfigMsg::MixClientToggle {
+                    client_id,
+                    selected,
+                } => {
+                    self.config.update(|c| {
+                        c.mix_clients.retain(|id| id != &client_id);
+                        // 超过路数上限的勾选直接忽略，UI 仍按配置显示。
+                        if selected && c.mix_clients.len() < MIX_MAX_LANES {
+                            c.mix_clients.push(client_id);
+                        }
+                    });
+                    self.send_mix_settings();
+                }
+                ConfigMsg::MixGain { client_id, gain } => {
+                    // 拖动期间只改内存并即时下发，避免每次滑杆事件都序列化写盘。
+                    self.config.update_without_write(|c| {
+                        c.mix_gains.insert(client_id, gain);
+                    });
+                    self.send_mix_settings();
+                }
+                ConfigMsg::MixGainCommit { client_id, gain } => {
+                    self.config.update(|c| {
+                        c.mix_gains.insert(client_id, gain);
+                    });
+                }
+                ConfigMsg::MixMuteToggle { client_id, muted } => {
+                    self.config.update(|c| {
+                        c.mix_mutes.retain(|id| id != &client_id);
+                        if muted {
+                            c.mix_mutes.push(client_id);
+                        }
+                    });
+                    self.send_mix_settings();
                 }
                 ConfigMsg::TargetLatency(target_latency_ms) => {
                     self.config
