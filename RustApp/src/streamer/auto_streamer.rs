@@ -234,10 +234,15 @@ fn spawn_device_watch(
                 if cleaned.contains(serial) {
                     continue;
                 }
-                if let Err(e) = remove_adb_reverse_proxy(serial, port).await {
-                    warn!("cannot clean stale adb proxy for {serial}: {e}");
+                match remove_adb_reverse_proxy(serial, port).await {
+                    // 只有真正删掉才记账；失败时下一轮继续重试，避免残留
+                    // tunnel 让非目标手机反复拨 loopback 被拒。
+                    Ok(()) => cleaned.push(serial.clone()),
+                    Err(e) => note_once(
+                        &mut tunnel_note,
+                        format!("cannot clean stale adb proxy for {serial}: {e}"),
+                    ),
                 }
-                cleaned.push(serial.clone());
             }
             cleaned.retain(|serial| wired.contains(serial) && !desired.contains(serial));
 

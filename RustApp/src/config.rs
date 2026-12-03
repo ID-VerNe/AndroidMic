@@ -1,4 +1,4 @@
-use std::{fmt::Display, net::IpAddr, str::FromStr, time::Duration};
+use std::{collections::HashMap, fmt::Display, net::IpAddr, str::FromStr, time::Duration};
 
 use clap::Parser;
 use light_enum::Values;
@@ -71,6 +71,12 @@ pub struct ConnectionTargetConfig {
     pub fallback_any: bool,
     /// 最近连接过的 LAN 客户端地址，供 UI 选择目标，不参与匹配优先级。
     pub recent_lan: Vec<IpAddr>,
+    /// 运行时学到的 `adb serial -> client_id` 绑定。
+    ///
+    /// 用户只配置了 `adb:<serial>` 时，目标手机拔线后从 LAN 连回来的
+    /// `client_id` 仍能命中同一个目标；不写回配置文件。
+    #[serde(skip)]
+    pub bound_client_ids: HashMap<String, String>,
 }
 
 impl Default for ConnectionTargetConfig {
@@ -79,6 +85,7 @@ impl Default for ConnectionTargetConfig {
             preferred: Vec::new(),
             fallback_any: true,
             recent_lan: Vec::new(),
+            bound_client_ids: HashMap::new(),
         }
     }
 }
@@ -174,6 +181,17 @@ impl ConnectionTargetConfig {
         Vec::new()
     }
 
+    /// 记录 `adb serial` 与该手机 `client_id` 的绑定。
+    ///
+    /// 只作用于当前进程：配置里仍保留用户选择的 `adb:<serial>`，但同一台
+    /// 手机之后从 LAN 连回来时也能被识别为目标，而不是当成“其他手机”拒绝。
+    pub fn bind_client_id(&mut self, serial: &str, client_id: &str) {
+        if !serial.is_empty() && !client_id.is_empty() {
+            self.bound_client_ids
+                .insert(serial.to_string(), client_id.to_string());
+        }
+    }
+
     /// 记录最近连接过的 LAN 地址，供设置页列表使用。
     pub fn remember_lan(&mut self, ip: IpAddr) {
         const MAX_RECENT_LAN: usize = 5;
@@ -238,9 +256,14 @@ pub struct TargetPeer<'a> {
 }
 
 impl TargetSpec {
-    fn matches(&self, peer: TargetPeer<'_>) -> bool {
+    fn matches(&self, peer: TargetPeer<'_>, bound_ids: &HashMap<String, String>) -> bool {
         match self {
-            TargetSpec::Adb(serial) => peer.serial == Some(serial.as_str()),
+            TargetSpec::Adb(serial) => {
+                peer.serial == Some(serial.as_str())
+                    || peer
+                        .client_id
+                        .is_some_and(|id| bound_ids.get(serial).is_some_and(|bound| bound == id))
+            }
             TargetSpec::Lan(ip) => peer.lan_ip == Some(*ip),
             TargetSpec::ClientId(id) => peer.client_id == Some(id.as_str()),
         }
@@ -267,7 +290,7 @@ impl ConnectionTargetConfig {
 
         for (rank, raw) in self.preferred.iter().enumerate() {
             if let Ok(spec) = raw.parse::<TargetSpec>()
-                && spec.matches(peer)
+                && spec.matches(peer, &self.bound_client_ids)
             {
                 return TargetMatch {
                     rank: Some(rank),
@@ -963,6 +986,39 @@ endpoint_id = "Whisper Cable"
         });
         assert!(!other.is_target);
         assert_eq!(other.rank, None);
+    }
+
+    #[test]
+    fn adb_target_accepts_its_bound_client_over_lan() {
+        let mut target = ConnectionTargetConfig {
+            preferred: vec!["adb:9e779dea".into()],
+            fallback_any: false,
+            ..Default::default()
+        };
+        let lan_peer = TargetPeer {
+            client_id: Some("phone-a"),
+            lan_ip: Some("192.168.3.19".parse().unwrap()),
+            serial: None,
+        };
+
+        // 还没学到绑定时，LAN 连接无法证明自己是目标。
+        assert!(!target.match_peer(lan_peer).is_target);
+
+        target.bind_client_id("9e779dea", "phone-a");
+        let matched = target.match_peer(lan_peer);
+        assert!(matched.is_target);
+        assert_eq!(matched.matched_by.as_deref(), Some("adb:9e779dea"));
+
+        // 别的手机不能借用这个绑定。
+        assert!(
+            !target
+                .match_peer(TargetPeer {
+                    client_id: Some("phone-b"),
+                    lan_ip: Some("192.168.3.20".parse().unwrap()),
+                    ..Default::default()
+                })
+                .is_target
+        );
     }
 
     #[test]

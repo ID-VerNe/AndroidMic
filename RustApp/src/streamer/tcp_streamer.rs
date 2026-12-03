@@ -372,6 +372,31 @@ impl TcpStreamer {
         )
     }
 
+    /// 记住本连接的 `adb serial -> client_id` 绑定。
+    ///
+    /// 目标只配置了 `adb:<serial>` 时，手机拔线后从 LAN 连回来的
+    /// `client_id` 仍能命中同一个目标，而不是被当成其他手机拒绝。
+    fn remember_bound_identity(&mut self) {
+        let Some(peer) = self.peer else {
+            return;
+        };
+        if !peer.ip().is_loopback() {
+            return;
+        }
+        let Some(serial) = self
+            .tunnel_serial
+            .lock()
+            .ok()
+            .and_then(|serial| serial.clone())
+        else {
+            return;
+        };
+        let Some(hello) = self.client_hello.as_ref() else {
+            return;
+        };
+        self.target.bind_client_id(&serial, &hello.client_id);
+    }
+
     /// 结束身份等待：接受则上报 Connected，拒绝则发 CaptureReject 并回到监听。
     async fn finish_identity(
         &mut self,
@@ -379,6 +404,7 @@ impl TcpStreamer {
     ) -> Result<Option<StreamerMsg>, ConnectError> {
         match self.resolve_identity() {
             Some(IdentityDecision::Accept) | Some(IdentityDecision::AcceptFallback) => {
+                self.remember_bound_identity();
                 self.identity = IdentityGate::Resolved;
                 if !self.announced {
                     self.announced = true;

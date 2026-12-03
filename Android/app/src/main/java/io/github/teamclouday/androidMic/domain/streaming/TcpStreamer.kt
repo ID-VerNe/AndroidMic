@@ -135,6 +135,10 @@ class TcpStreamer(
 
     // connect to server
     override fun connect(): Boolean {
+        // A manual/normal Connect starts a fresh window: a previous explicit
+        // rejection must not keep the new attempt from dialling.
+        rejectedByPc = false
+        identitySent = false
         // AUTO walks loopback then LAN; the manual transports keep their single
         // configured endpoint.
         val candidates =
@@ -163,7 +167,7 @@ class TcpStreamer(
     // stream data through socket
     override fun start(audioStream: Flow<AudioPacket>, tx: Messenger) {
         streamJob?.cancel()
-        startReader(tx)
+        startReader()
 
         streamJob = scope.launch {
             audioStream.collect { data ->
@@ -305,7 +309,7 @@ class TcpStreamer(
                     socket = newSocket
                     transportHint = if (candidate == AutoTransport.LOOPBACK) "usb" else "lan"
                     identitySent = false
-                    startReader(tx)
+                    startReader()
                     Log.d(tag, "reconnected [$candidate] ($transportHint)")
                     return@launch
                 }
@@ -356,7 +360,7 @@ class TcpStreamer(
      * Reader coroutine for PC -> phone control frames (4-byte big-endian length +
      * CaptureEnvelope). Started after the handshake; only TCP/ADB carry on-demand control.
      */
-    private fun startReader(tx: Messenger?) {
+    private fun startReader() {
         readerJob?.cancel()
         val socket = socket ?: return
 
@@ -395,7 +399,7 @@ class TcpStreamer(
                     val reason = parseIdentityReject(payload)
                     Log.d(tag, "identity frame=${payload.joinToString("") { "%02x".format(it) }} reason=$reason")
                     if (reason != null) {
-                        handleReject(tx, reason)
+                        handleReject(reason)
                         return@launch
                     }
                     continue
@@ -407,7 +411,7 @@ class TcpStreamer(
                     is CaptureMessage.Control -> captureListener?.onCaptureControl(message.enabled)
                     is CaptureMessage.IdentityRequest -> sendClientHello()
                     is CaptureMessage.Reject -> {
-                        handleReject(tx, message.reason)
+                        handleReject(message.reason)
                         return@launch
                     }
                 }
@@ -452,15 +456,16 @@ class TcpStreamer(
      * PC 明确拒绝：停止 Auto 重连窗口，通知服务停止采集，并把原因送到界面。
      * 不再反复拨号，避免被锁定手机持续抢占连接。
      */
-    private fun handleReject(tx: Messenger?, reason: Int) {
+    private fun handleReject(reason: Int) {
         rejectedByPc = true
         reconnectJob?.cancel()
         reconnectJob = null
         Log.w(tag, "PC rejected this phone (reason=$reason); giving up this reconnect window")
+        // 停止流程由 onCaptureRejected 的接收方统一执行；这里再发 StopStream
+        // 会让服务收到两条停止命令，界面出现重复的“已断开”。
         captureListener?.onCaptureRejected(reason)
         closeCurrentSocket()
         teardownStream()
-        runCatching { tx?.send(CommandData(Command.StopStream).toCommandMsg()) }
     }
 
     private fun handleHello(hello: CaptureMessage.Hello) {

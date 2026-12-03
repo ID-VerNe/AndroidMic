@@ -31,20 +31,22 @@ use crate::streamer::usb_streamer::UsbStreamer;
 pub use message::AudioPacketMessage;
 
 /// 设置页“目标手机”列表：可用的 adb 设备（serial + model）。
+///
+/// `wired_only` 对应 Auto 模式：只有 USB 设备会建 loopback tunnel，列出
+/// 无线调试设备会得到永远无法命中的选项。手动 ADB 模式仍可使用无线设备。
 #[cfg(feature = "adb")]
-pub async fn probe_adb_targets() -> Vec<(String, String)> {
+pub async fn probe_adb_targets(wired_only: bool) -> Vec<(String, String)> {
     adb_streamer::probe_devices()
         .await
         .map(|devices| {
             devices
                 .into_iter()
-                .filter(|device| {
-                    matches!(
-                        device.kind,
-                        adb_streamer::DeviceKind::Wired
-                            | adb_streamer::DeviceKind::Wireless
-                            | adb_streamer::DeviceKind::Emulator
-                    )
+                .filter(|device| match device.kind {
+                    adb_streamer::DeviceKind::Wired => true,
+                    adb_streamer::DeviceKind::Wireless | adb_streamer::DeviceKind::Emulator => {
+                        !wired_only
+                    }
+                    _ => false,
                 })
                 .map(|device| (device.serial, device.model.unwrap_or_default()))
                 .collect()

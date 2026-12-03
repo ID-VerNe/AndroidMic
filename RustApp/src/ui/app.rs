@@ -135,12 +135,18 @@ fn initial_target_choices(config: &Config) -> Vec<TargetChoice> {
 }
 
 /// 刷新目标列表：`adb devices -l` + 最近 LAN 客户端。
-async fn fetch_target_choices(recent_lan: Vec<IpAddr>) -> Vec<TargetChoice> {
+///
+/// `include_wireless` 只在手动 ADB 模式为 true；Auto 模式不会为无线调试
+/// 设备建 tunnel，列出它们只会得到永远无法命中的选项。
+async fn fetch_target_choices(
+    recent_lan: Vec<IpAddr>,
+    include_wireless: bool,
+) -> Vec<TargetChoice> {
     let mut choices = vec![TargetChoice::AnyPhone];
 
     #[cfg(feature = "adb")]
     {
-        for (serial, model) in streamer::probe_adb_targets().await {
+        for (serial, model) in streamer::probe_adb_targets(!include_wireless).await {
             choices.push(TargetChoice::Adb { serial, model });
         }
     }
@@ -1200,11 +1206,15 @@ impl Application for AppState {
                     self.settings_window = Some(CustomWindow { window_id: new_id });
                     let set_window_title =
                         self.set_window_title(fl!("settings_window_title"), new_id);
-                    let recent_lan = self.config.data().connection_target.recent_lan.clone();
-                    let refresh_targets =
-                        Task::perform(fetch_target_choices(recent_lan), |choices| {
+                    let config = self.config.data();
+                    let recent_lan = config.connection_target.recent_lan.clone();
+                    let include_wireless = config.connection_mode == ConnectionMode::Adb;
+                    let refresh_targets = Task::perform(
+                        fetch_target_choices(recent_lan, include_wireless),
+                        |choices| {
                             cosmic::Action::App(AppMsg::Config(ConfigMsg::TargetDevices(choices)))
-                        });
+                        },
+                    );
                     return command
                         .map(|_| cosmic::action::Action::None)
                         .chain(set_window_title)
@@ -1415,10 +1425,15 @@ impl Application for AppState {
                     }
                 },
                 ConfigMsg::RefreshTargetDevices => {
-                    let recent_lan = self.config.data().connection_target.recent_lan.clone();
-                    return Task::perform(fetch_target_choices(recent_lan), |choices| {
-                        cosmic::Action::App(AppMsg::Config(ConfigMsg::TargetDevices(choices)))
-                    });
+                    let config = self.config.data();
+                    let recent_lan = config.connection_target.recent_lan.clone();
+                    let include_wireless = config.connection_mode == ConnectionMode::Adb;
+                    return Task::perform(
+                        fetch_target_choices(recent_lan, include_wireless),
+                        |choices| {
+                            cosmic::Action::App(AppMsg::Config(ConfigMsg::TargetDevices(choices)))
+                        },
+                    );
                 }
                 ConfigMsg::TargetDevices(choices) => {
                     self.target_devices = choices;

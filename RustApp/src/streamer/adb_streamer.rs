@@ -1,6 +1,7 @@
 use anyhow::Result;
 use std::net::IpAddr;
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::process::Command;
 use tokio::task::JoinHandle;
@@ -23,6 +24,8 @@ pub struct AdbStreamer {
     device_watch: JoinHandle<()>,
     /// 手动 ADB 模式的目标锁定；为空时保持旧行为（所有设备）。
     target: ConnectionTargetConfig,
+    /// loopback 连接对应的 adb serial 提示，与 TcpStreamer 共享。
+    tunnel_serial: Arc<Mutex<Option<String>>>,
 }
 
 /// how often the device watcher runs `adb devices`
@@ -293,27 +296,37 @@ async fn recreate_reverse_proxies(devices: &[String], port: u16) -> Result<(), C
     Ok(())
 }
 
+/// 更新身份提示：只有唯一 tunnel 时才能把 loopback 连接归到某台设备。
+fn update_tunnel_hint(hint: &Mutex<Option<String>>, devices: &[String]) {
+    if let Ok(mut hint) = hint.lock() {
+        *hint = (devices.len() == 1).then(|| devices[0].clone());
+    }
+}
+
 /// Rebuild the reverse proxy with a few bounded retries. A `adb kill-server`
 /// or a replug can remove the tunnel while the local TCP listener stays alive.
+/// 成功时返回实际建好 tunnel 的设备列表，供调用方更新身份提示。
 async fn rebuild_reverse_proxies(
     port: u16,
     target: &ConnectionTargetConfig,
-) -> Result<(), ConnectError> {
+) -> Result<Vec<String>, ConnectError> {
     let mut last_error = None;
 
     for attempt in 0..ADB_REVERSE_ATTEMPTS {
         let result = match get_connected_devices().await {
             Ok(devices) => {
                 let devices = target.adb_serials_to_tunnel(&devices);
-                recreate_reverse_proxies(&devices, port).await
+                recreate_reverse_proxies(&devices, port)
+                    .await
+                    .map(|()| devices)
             }
             Err(e) => Err(e),
         };
 
         match result {
-            Ok(()) => {
+            Ok(devices) => {
                 info!("adb reverse proxy rebuilt");
-                return Ok(());
+                return Ok(devices);
             }
             Err(e) => {
                 warn!(
@@ -455,6 +468,7 @@ fn spawn_device_watch(
     port: u16,
     initially_present: bool,
     target: ConnectionTargetConfig,
+    tunnel_serial: Arc<Mutex<Option<String>>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut present = initially_present;
@@ -477,6 +491,10 @@ fn spawn_device_watch(
                 match recreate_reverse_proxies(&devices, port).await {
                     Ok(()) => {
                         present = true;
+                        // Connect 时设备还没插上、之后才插入：tunnel 建好后
+                        // 必须补上身份提示，否则目标手机从 loopback 连进来
+                        // 时会被当成“未知来源”拒绝。
+                        update_tunnel_hint(&tunnel_serial, &devices);
                         let mut device_note = None;
                         for device_id in &devices {
                             // a flapping cable re-attaches the device, but it
@@ -489,6 +507,7 @@ fn spawn_device_watch(
             } else if !now_present && present {
                 info!("adb device detached");
                 present = false;
+                update_tunnel_hint(&tunnel_serial, &[]);
             }
         }
     })
@@ -501,7 +520,7 @@ pub async fn new(
     on_demand_enabled: bool,
     target: ConnectionTargetConfig,
 ) -> Result<AdbStreamer, ConnectError> {
-    let tunnel_serial = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let tunnel_serial = Arc::new(Mutex::new(None));
     let tcp_streamer = tcp_streamer::new(
         "127.0.0.1".parse().unwrap(),
         port,
@@ -519,9 +538,7 @@ pub async fn new(
 
     if present {
         recreate_reverse_proxies(&devices, port).await?;
-        if let Ok(mut hint) = tunnel_serial.lock() {
-            *hint = (devices.len() == 1).then(|| devices[0].clone());
-        }
+        update_tunnel_hint(&tunnel_serial, &devices);
         let mut note = None;
         for device_id in &devices {
             // explicit ADB mode used to wake on every Connect; keep the
@@ -532,12 +549,13 @@ pub async fn new(
         info!("no matching adb device at startup, waiting for one on port {port}");
     }
 
-    let device_watch = spawn_device_watch(port, present, target.clone());
+    let device_watch = spawn_device_watch(port, present, target.clone(), tunnel_serial.clone());
 
     let streamer = AdbStreamer {
         tcp_streamer,
         device_watch,
         target,
+        tunnel_serial,
     };
     Ok(streamer)
 }
@@ -553,8 +571,11 @@ impl StreamerTrait for AdbStreamer {
             // there is nothing to rebuild yet, so keep the `Listening` message
             // and let a later Connect (or the device watcher) restore the tunnel
             // instead of turning the drop into a streamer error.
-            if let Err(e) = rebuild_reverse_proxies(self.tcp_streamer.port, &self.target).await {
-                warn!("can't rebuild adb reverse proxy after the connection dropped: {e}");
+            match rebuild_reverse_proxies(self.tcp_streamer.port, &self.target).await {
+                Ok(devices) => update_tunnel_hint(&self.tunnel_serial, &devices),
+                Err(e) => {
+                    warn!("can't rebuild adb reverse proxy after the connection dropped: {e}")
+                }
             }
         }
 
@@ -690,6 +711,21 @@ emulator-5554          device product:sdk_gphone64_x86_64 model:sdk_gphone64_x86
     fn empty_listing_has_no_devices() {
         assert!(kinds(EMPTY).is_empty());
         assert!(kinds("").is_empty());
+    }
+
+    #[test]
+    fn tunnel_hint_tracks_a_single_device() {
+        let hint = Mutex::new(None);
+
+        update_tunnel_hint(&hint, &[]);
+        assert!(hint.lock().unwrap().is_none());
+
+        update_tunnel_hint(&hint, &["9e779dea".into()]);
+        assert_eq!(hint.lock().unwrap().as_deref(), Some("9e779dea"));
+
+        // 两台设备共享同一端口时，loopback 连接无法归属到某一台。
+        update_tunnel_hint(&hint, &["9e779dea".into(), "392QBFDR222L5".into()]);
+        assert!(hint.lock().unwrap().is_none());
     }
 
     #[test]
