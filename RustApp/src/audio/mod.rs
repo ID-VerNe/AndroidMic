@@ -9,6 +9,7 @@ use crate::{
     ui::app::{AppState, Stream},
 };
 
+pub mod asrc;
 mod chunked_ring_buffer;
 pub mod denoise_rnnoise;
 pub mod mixer;
