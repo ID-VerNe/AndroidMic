@@ -525,6 +525,13 @@ pub fn settings_window(app: &AppState) -> Element<'_, ConfigMsg> {
                             let selected = config.mix_clients.contains(&device.client_id);
                             // 自动模式下没有显式勾选，但正在混音的设备也要能调音量。
                             let controllable = selected || device.in_mix;
+                            let peak = app
+                                .mix_levels
+                                .iter()
+                                .find(|level| level.client_id == device.client_id)
+                                .map(|level| level.peak)
+                                .unwrap_or(0.0)
+                                .min(1.0);
                             let toggle_id = device.client_id.clone();
                             let mut device_row = row()
                                 .width(Length::Fill)
@@ -536,6 +543,10 @@ pub fn settings_window(app: &AppState) -> Element<'_, ConfigMsg> {
                                         selected: checked,
                                     },
                                 ))
+                                .push(
+                                    widget::progress_bar(0.0..=1.0, peak)
+                                        .width(Length::Fixed(60.0)),
+                                )
                                 .push(text::caption(if !device.online {
                                     fl!("mix_device_offline")
                                 } else if device.transport_hint == "usb" {
