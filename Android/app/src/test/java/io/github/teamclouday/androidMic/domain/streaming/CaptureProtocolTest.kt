@@ -53,7 +53,10 @@ class CaptureProtocolTest {
 
         assertEquals(42, ack.nonce)
         assertEquals(CaptureMessage.PROTOCOL_VERSION, ack.protocolVersion)
-        assertEquals(CaptureMessage.CAPABILITY_ON_DEMAND, ack.capabilities)
+        assertEquals(
+            CaptureMessage.CAPABILITY_ON_DEMAND or CaptureMessage.CAPABILITY_TIMESTAMPED_AUDIO,
+            ack.capabilities,
+        )
     }
 
     @Test

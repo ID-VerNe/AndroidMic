@@ -61,6 +61,9 @@ class TcpStreamer(
     @Volatile
     private var rejectedByPc = false
 
+    /** 音频包序号：同一连接内单调递增，供 PC 侧多路混音做丢包/重复检测。 */
+    private var audioSeq = 0L
+
     companion object {
 
         fun wifi(
@@ -180,6 +183,7 @@ class TcpStreamer(
     // stream data through socket
     override fun start(audioStream: Flow<AudioPacket>, tx: Messenger) {
         streamJob?.cancel()
+        audioSeq = 0L
         startReader()
 
         streamJob = scope.launch {
@@ -192,6 +196,8 @@ class TcpStreamer(
                         .setSampleRate(data.sampleRate)
                         .setAudioFormat(data.audioFormat)
                         .setChannelCount(data.channelCount)
+                        .setSeq(audioSeq++)
+                        .setCaptureTsNs(data.captureTsNs)
                         .build()
                     val pack = message.toByteArray()
 

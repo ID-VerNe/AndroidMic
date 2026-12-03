@@ -115,6 +115,7 @@ pub enum ConfigMsg {
     OnDemandEnabled(bool),
     OnDemandEndpointInput(String),
     OnDemandEndpointSave,
+    MixMode(bool),
     TargetSelected(TargetChoice),
     TargetFallbackAny(bool),
     TargetLanInput(String),

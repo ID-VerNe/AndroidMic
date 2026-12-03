@@ -119,3 +119,6 @@ update_download = 下载更新
 update_install = 立即安装并重启
 update_failed = 更新失败
 update_restart_note = 安装会退出应用，完成后自动重启。
+mix_mode = 多麦克风混音
+mix_mode_enabled = 启用多麦克风混音（实验）
+mix_mode_hint = 最多混合两路带采集时间戳的手机；关闭时只有一台手机出声，其余保持热备。

@@ -109,3 +109,6 @@ update_download = Télécharger la mise à jour
 update_install = Installer et redémarrer
 update_failed = Échec de la mise à jour
 update_restart_note = L'installation ferme l'application et la redémarre automatiquement.
+mix_mode = Mixage multi-micros
+mix_mode_enabled = Activer le mixage multi-micros (expérimental)
+mix_mode_hint = Mixe jusqu'à deux téléphones compatibles horodatage. Désactivé, un seul téléphone émet et les autres restent en attente.

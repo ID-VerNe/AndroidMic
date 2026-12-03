@@ -119,3 +119,6 @@ update_download = Download update
 update_install = Install and restart
 update_failed = Update failed
 update_restart_note = Installing closes the app and restarts it automatically.
+mix_mode = Multi-mic mixing
+mix_mode_enabled = Enable multi-mic mixing (experimental)
+mix_mode_hint = Mixes up to two phones that report capture timestamps. When off, only one phone is active and the others stay on hot standby.
