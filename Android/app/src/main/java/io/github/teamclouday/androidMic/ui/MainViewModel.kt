@@ -31,6 +31,9 @@ import io.github.teamclouday.androidMic.domain.service.ResponseData
 import io.github.teamclouday.androidMic.domain.service.ResponseKind
 import io.github.teamclouday.androidMic.domain.streaming.AutoTransport
 import io.github.teamclouday.androidMic.ui.utils.UiHelper
+import io.github.teamclouday.androidMic.update.AppUpdater
+import io.github.teamclouday.androidMic.update.ReleaseManifest
+import io.github.teamclouday.androidMic.update.UpdatePhase
 import io.github.teamclouday.androidMic.utils.Either
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
@@ -40,6 +43,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 
 private const val TAG = "MainViewModel"
+private const val STARTUP_UPDATE_CHECK_DELAY_MS = 10_000L
 
 class MainViewModel : ViewModel() {
 
@@ -64,6 +68,13 @@ class MainViewModel : ViewModel() {
     /** Live on-demand gate state; drives the status line above the log. */
     val captureState = mutableStateOf(CaptureGate.State.Legacy)
 
+    private val appContext = AndroidMicApp.appModule.context
+
+    /** 只有正式渠道参与 GitHub Release 更新。 */
+    val updateSupported: Boolean = AppUpdater.isSupportedChannel(appContext)
+    val updatePhase = mutableStateOf<UpdatePhase>(UpdatePhase.Idle)
+    private var updateCheckInFlight = false
+
     private var autoConnectJob: Job? = null
     private var autoAttempt: CompletableDeferred<Boolean>? = null
     private var autoConnectPausedLocal = false
@@ -72,6 +83,99 @@ class MainViewModel : ViewModel() {
 
     init {
         Log.d(TAG, "init")
+
+        // 启动后延迟静默检查一次；失败只写日志，不打扰用户。
+        if (updateSupported) {
+            viewModelScope.launch {
+                delay(STARTUP_UPDATE_CHECK_DELAY_MS)
+                checkForUpdates(silent = true)
+            }
+        }
+    }
+
+    /** 设置页「检查更新」入口：按当前状态决定检查、下载或安装。 */
+    fun onUpdateItemClick() {
+        if (!updateSupported) return
+
+        when (val phase = updatePhase.value) {
+            is UpdatePhase.Available -> downloadUpdate(phase.manifest)
+            is UpdatePhase.Ready -> {
+                if (phase.apk.exists()) {
+                    installUpdate(phase)
+                } else {
+                    checkForUpdates(silent = false)
+                }
+            }
+
+            UpdatePhase.Checking, is UpdatePhase.Downloading -> Unit
+            else -> checkForUpdates(silent = false)
+        }
+    }
+
+    private fun checkForUpdates(silent: Boolean) {
+        if (!updateSupported || updateCheckInFlight) return
+
+        val previous = updatePhase.value
+        if (previous is UpdatePhase.Checking || previous is UpdatePhase.Downloading) return
+
+        updateCheckInFlight = true
+        // 静默检查不改变界面状态，避免启动 10 秒后闪一下“正在检查”。
+        if (!silent) {
+            updatePhase.value = UpdatePhase.Checking
+        }
+        viewModelScope.launch {
+            val result = try {
+                AppUpdater.check(appContext)
+            } finally {
+                updateCheckInFlight = false
+            }
+            when (result) {
+                is AppUpdater.CheckResult.Available -> {
+                    updatePhase.value = UpdatePhase.Available(result.manifest)
+                }
+
+                AppUpdater.CheckResult.UpToDate -> {
+                    updatePhase.value = UpdatePhase.UpToDate
+                }
+
+                is AppUpdater.CheckResult.Failed -> {
+                    Log.w(TAG, "update check failed: ${result.message}")
+                    if (silent) {
+                        // 定时检查失败保持原状态，避免一启动就显示错误。
+                        updatePhase.value = previous
+                    } else {
+                        updatePhase.value = UpdatePhase.Failed(result.message)
+                        uiHelper.makeToast(uiHelper.getString(R.string.update_check_failed))
+                    }
+                }
+            }
+        }
+    }
+
+    private fun downloadUpdate(manifest: ReleaseManifest) {
+        updatePhase.value = UpdatePhase.Downloading(manifest.version)
+        viewModelScope.launch {
+            when (val result = AppUpdater.download(appContext, manifest)) {
+                is AppUpdater.DownloadResult.Ready -> {
+                    val phase = UpdatePhase.Ready(result.version, result.apk)
+                    updatePhase.value = phase
+                    installUpdate(phase)
+                }
+
+                is AppUpdater.DownloadResult.Failed -> {
+                    Log.w(TAG, "update download failed: ${result.message}")
+                    updatePhase.value = UpdatePhase.Failed(result.message)
+                    uiHelper.makeToast(uiHelper.getString(R.string.update_download_failed))
+                }
+            }
+        }
+    }
+
+    private fun installUpdate(phase: UpdatePhase.Ready) {
+        if (!AppUpdater.install(appContext, phase.apk)) {
+            // 保留 Ready，用户点一下还能重试。
+            uiHelper.makeToast(uiHelper.getString(R.string.update_install_failed))
+        }
     }
 
     private inner class ReplyHandler(looper: Looper) : Handler(looper) {

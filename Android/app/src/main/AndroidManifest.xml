@@ -8,6 +8,8 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- 自动更新：下载 APK 后拉起系统安装器 -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <!-- required on Android 17+ (targetSdk 37) to reach the PC over the local network -->
     <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
     <!-- needed for the wifi low latency lock -->
@@ -69,6 +71,17 @@
         <service
             android:name="io.github.teamclouday.androidMic.domain.service.ForegroundService"
             android:foregroundServiceType="microphone" />
+
+        <!-- 自动更新下载的 APK 通过 FileProvider 交给系统安装器 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
 
     </application>
 

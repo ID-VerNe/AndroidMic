@@ -72,4 +72,20 @@
     <string name="stop_streaming">停止推流</string>
     <string name="stop_recording">停止录制</string>
 
+    <!--
+    更新
+    -->
+    <string name="update_check_title">检查更新</string>
+    <string name="update_idle">尚未检查</string>
+    <string name="update_checking">正在检查更新…</string>
+    <string name="update_up_to_date">已是最新版本</string>
+    <string name="update_available">发现新版本 %1$s，点按下载</string>
+    <string name="update_downloading">正在下载 %1$s…</string>
+    <string name="update_ready">已下载 %1$s，点按安装</string>
+    <string name="update_failed">检查失败，点按重试</string>
+    <string name="update_unsupported">开发版不参与正式更新</string>
+    <string name="update_check_failed">检查更新失败</string>
+    <string name="update_download_failed">下载更新失败</string>
+    <string name="update_install_failed">无法启动安装器</string>
+
 </resources>

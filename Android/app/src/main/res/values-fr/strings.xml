@@ -74,4 +74,20 @@
     <string name="mute">Rendre muet</string>
     <string name="unmute">Réactiver le son</string>
 
+    <!--
+    Mises à jour
+    -->
+    <string name="update_check_title">Vérifier les mises à jour</string>
+    <string name="update_idle">Pas encore vérifié</string>
+    <string name="update_checking">Vérification des mises à jour…</string>
+    <string name="update_up_to_date">Vous avez la dernière version</string>
+    <string name="update_available">Version %1$s disponible, touchez pour télécharger</string>
+    <string name="update_downloading">Téléchargement de %1$s…</string>
+    <string name="update_ready">Version %1$s téléchargée, touchez pour installer</string>
+    <string name="update_failed">Échec de la vérification, touchez pour réessayer</string>
+    <string name="update_unsupported">Les versions de développement ne se mettent pas à jour depuis les releases</string>
+    <string name="update_check_failed">Échec de la vérification</string>
+    <string name="update_download_failed">Échec du téléchargement</string>
+    <string name="update_install_failed">Impossible d’ouvrir l’installateur</string>
+
 </resources>

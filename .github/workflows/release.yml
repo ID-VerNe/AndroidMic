@@ -15,6 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.get_version.outputs.version }}
+      version_code: ${{ steps.get_version.outputs.version_code }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v6
@@ -24,7 +25,15 @@ jobs:
         id: get_version
         run: |
           VERSION=$(grep '^version' ./RustApp/Cargo.toml | head -n 1 | awk -F '"' '{print $2}')
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "仅支持三段式正式版本号，当前为：$VERSION"
+            exit 1
+          fi
+          IFS='.' read -r MAJOR MINOR PATCH <<< "$VERSION"
+          PATCH=${PATCH%%-*}
+          VERSION_CODE=$((10#$MAJOR * 10000 + 10#$MINOR * 100 + 10#$PATCH))
           echo "version=$VERSION" >> $GITHUB_OUTPUT
+          echo "version_code=$VERSION_CODE" >> $GITHUB_OUTPUT
 
   build-app:
     name: Build Rust App
@@ -165,7 +174,9 @@ jobs:
         working-directory: ./Android
         run: |
           echo $KEY_BASE64 | base64 --decode > app/key.jks
-          ./gradlew assembleRelease
+          ./gradlew assembleRelease \
+            -PappVersionName="${{ needs.get-version.outputs.version }}" \
+            -PappVersionCode="${{ needs.get-version.outputs.version_code }}"
 
       - name: List APK files
         working-directory: ./Android
@@ -186,6 +197,8 @@ jobs:
     name: Create GitHub Release
     needs: [build-app, build-android, get-version]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout code
@@ -199,6 +212,49 @@ jobs:
 
       - name: Display structure of downloaded files
         run: find all-artifacts -type f | sort
+
+      - name: Generate latest.json
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.get-version.outputs.version }}"
+          VERSION_CODE="${{ needs.get-version.outputs.version_code }}"
+
+          APK=$(find all-artifacts -maxdepth 1 -name "AndroidMic_${VERSION}.apk" | head -n 1)
+          # 优先匹配 x64 的 setup.exe；cargo-packager 命名变化时退回任意 x64 exe。
+          WIN=$(find all-artifacts -maxdepth 1 -iname "*setup.exe" \( -iname "*x64*" -o -iname "*x86_64*" \) | head -n 1)
+          if [ -z "$WIN" ]; then
+            WIN=$(find all-artifacts -maxdepth 1 \( -iname "*x86_64*.exe" -o -iname "*x64*.exe" \) | head -n 1)
+          fi
+
+          if [ -z "$APK" ] || [ -z "$WIN" ]; then
+            echo "缺少 Android 或 Windows 产物，无法生成 latest.json"
+            find all-artifacts -maxdepth 1 -type f | sort
+            exit 1
+          fi
+
+          APK_SHA=$(sha256sum "$APK" | awk '{print $1}')
+          WIN_SHA=$(sha256sum "$WIN" | awk '{print $1}')
+          PUBLISHED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+
+          cat > all-artifacts/latest.json <<EOF
+          {
+            "version": "${VERSION}",
+            "versionCode": ${VERSION_CODE},
+            "publishedAt": "${PUBLISHED_AT}",
+            "assets": {
+              "android": {
+                "name": "$(basename "$APK")",
+                "sha256": "${APK_SHA}"
+              },
+              "windows": {
+                "name": "$(basename "$WIN")",
+                "sha256": "${WIN_SHA}"
+              }
+            }
+          }
+          EOF
+
+          cat all-artifacts/latest.json
 
       - name: Create Release
         uses: softprops/action-gh-release@v3

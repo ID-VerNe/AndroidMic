@@ -14,6 +14,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.HorizontalDivider
@@ -43,6 +44,7 @@ import io.github.teamclouday.androidMic.ui.home.dialog.DialogIpPort
 import io.github.teamclouday.androidMic.ui.home.dialog.DialogMode
 import io.github.teamclouday.androidMic.ui.home.dialog.DialogSampleRate
 import io.github.teamclouday.androidMic.ui.home.dialog.DialogTheme
+import io.github.teamclouday.androidMic.update.UpdatePhase
 import kotlinx.coroutines.launch
 
 
@@ -194,7 +196,34 @@ fun DrawerBody(vm: MainViewModel) {
                 }
             }
         )
+
+        SettingsItem(
+            title = stringResource(id = R.string.update_check_title),
+            subTitle = updateStatusText(vm.updateSupported, vm.updatePhase.value),
+            contentDescription = "check for updates",
+            icon = Icons.Rounded.SystemUpdate,
+            onClick = { vm.onUpdateItemClick() },
+        )
     }
+}
+
+
+@Composable
+private fun updateStatusText(supported: Boolean, phase: UpdatePhase): String = when {
+    !supported -> stringResource(R.string.update_unsupported)
+    phase is UpdatePhase.Checking -> stringResource(R.string.update_checking)
+    phase is UpdatePhase.UpToDate -> stringResource(R.string.update_up_to_date)
+    phase is UpdatePhase.Available ->
+        stringResource(R.string.update_available, phase.manifest.version)
+
+    phase is UpdatePhase.Downloading ->
+        stringResource(R.string.update_downloading, phase.version)
+
+    phase is UpdatePhase.Ready ->
+        stringResource(R.string.update_ready, phase.version)
+
+    phase is UpdatePhase.Failed -> stringResource(R.string.update_failed)
+    else -> stringResource(R.string.update_idle)
 }
 
 
