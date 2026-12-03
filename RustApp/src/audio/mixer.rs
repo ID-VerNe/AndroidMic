@@ -1,48 +1,43 @@
-//! 多路实时混音（P1 MVP）。
+//! 多路实时混音。
 //!
 //! 每个 session 一条 [`SessionLane`]：上游已经把音频解码、降噪并重采样到输出
-//! 格式，这里只负责缓冲、按水位校正手机与声卡之间的时钟差，以及给混音器提供
+//! 格式，这里负责缓冲、用连续 ASRC 吸收手机与声卡的时钟差，并给混音器提供
 //! 固定帧长。所有 lane 的帧在 [`Mixer::mix`] 中求和并软限幅。
+//!
+//! 跨设备能力边界：各手机的 `capture_ts_ns` epoch 不同，无法做样本级绝对同步；
+//! 这里只保证各 lane 收敛到同一缓冲延迟，并让相对漂移不随时间累积。
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+use super::asrc::{AsrcBuffer, ClockTracker, PacketTiming};
 
 /// 混音 tick 周期（毫秒）。
 pub const MIX_TICK_MS: u64 = 10;
 
-/// 缓冲水位目标，单位毫秒。
-const TARGET_MS: usize = 60;
-/// 允许的最高水位；超过后丢弃到目标水位（手机时钟偏快）。
-const MAX_MS: usize = 150;
-/// 最低水位；低于后插入一帧（手机时钟偏慢），避免每个 tick 都欠载。
-const MIN_MS: usize = 15;
-
 /// 软限幅的拐点：低于它的样本原样通过。
 const LIMIT_KNEE: f32 = 0.7;
 
-/// 一路输入的重采样后缓冲，样本按输出声道交错。
+/// 一路输入：连续 ASRC 缓冲 + 手机时钟跟踪 + 每路 gain/mute。
 pub struct SessionLane {
     channels: usize,
-    sample_rate: usize,
-    buffer: VecDeque<f32>,
+    asrc: AsrcBuffer,
+    clock: ClockTracker,
     gain: f32,
     muted: bool,
-    /// 水位校正统计：丢弃/补齐的帧数。
-    pub dropped_frames: u64,
-    pub inserted_frames: u64,
     /// 自上次读取以来的峰值（已应用 gain/mute）。
     peak: f32,
 }
 
 impl SessionLane {
     pub fn new(channels: usize, sample_rate: usize) -> Self {
+        let channels = channels.max(1);
         Self {
-            channels: channels.max(1),
-            sample_rate: sample_rate.max(1),
-            buffer: VecDeque::new(),
+            channels,
+            asrc: AsrcBuffer::new(channels, sample_rate),
+            clock: ClockTracker::new(sample_rate),
             gain: 1.0,
             muted: false,
-            dropped_frames: 0,
-            inserted_frames: 0,
             peak: 0.0,
         }
     }
@@ -61,68 +56,68 @@ impl SessionLane {
     }
 
     pub fn buffered_frames(&self) -> usize {
-        self.buffer.len() / self.channels
+        self.asrc.buffered_frames()
     }
 
-    /// 写入一包已转换到输出格式的交错样本。
+    pub fn buffered_ms(&self) -> f64 {
+        self.asrc.buffered_ms()
+    }
+
+    /// 手机/PC 时钟速率差，单位 ppm，仅用于诊断。
+    pub fn drift_ppm(&self) -> f64 {
+        self.clock.drift() * 1e6
+    }
+
+    /// 当前 ASRC 比率修正，单位 ppm，仅用于诊断。
+    pub fn step_ppm(&self) -> f64 {
+        self.asrc.step_ppm()
+    }
+
+    /// 安全阀丢弃的帧数。
+    pub fn dropped_frames(&self) -> u64 {
+        self.asrc.discarded_frames
+    }
+
+    /// 欠载补零的帧数。
+    pub fn underrun_frames(&self) -> u64 {
+        self.asrc.underrun_frames
+    }
+
+    /// 因丢包补齐的静音帧数。
+    pub fn gap_filled_frames(&self) -> u64 {
+        self.clock.filled_frames
+    }
+
+    /// 写入一包已转换到输出格式的交错样本（不带时间戳，供测试/降级路径使用）。
     pub fn push(&mut self, interleaved: &[f32]) {
-        self.buffer.extend(interleaved.iter().copied());
-        self.trim();
+        self.asrc.push(interleaved);
     }
 
-    /// 水位过高时丢弃最旧的音频，回到目标水位。
-    fn trim(&mut self) {
-        let max = self.ms_to_frames(MAX_MS);
-        let target = self.ms_to_frames(TARGET_MS);
-        let buffered = self.buffered_frames();
-        if buffered > max {
-            let drop = buffered - target;
-            self.buffer.drain(..drop * self.channels);
-            self.dropped_frames += drop as u64;
+    /// 写入一包音频，并用 `seq` / `capture_ts_ns` 维护该路的连续时间线：
+    /// 丢包补等长静音，断流/换台则重锚，不把缺口压缩掉。
+    pub fn push_timed(&mut self, interleaved: &[f32], timing: PacketTiming, now: Instant) {
+        let frames = interleaved.len() / self.channels;
+        let fill = self.clock.observe(timing, now, frames);
+        if fill > 0 {
+            self.asrc.push_silence(fill);
         }
+        self.asrc.push(interleaved);
     }
 
-    /// 取 `frames` 帧到 `out`（长度必须是 `frames * channels`）；不足补静音，
-    /// 低于最低水位时先插入一帧。返回本 tick 是否拿满了数据。
+    /// 取 `frames` 帧到 `out`（长度必须是 `frames * channels`），不足补静音。
+    /// 返回本 tick 是否拿满了数据。
     pub fn take(&mut self, frames: usize, out: &mut [f32]) -> bool {
         debug_assert_eq!(out.len(), frames * self.channels);
 
-        if self.buffered_frames() < self.ms_to_frames(MIN_MS) {
-            self.insert_one_frame();
-        }
+        self.asrc.set_drift(self.clock.drift());
+        let full = self.asrc.take(frames, out);
 
-        let available = self.buffered_frames().min(frames);
         let gain = if self.muted { 0.0 } else { self.gain };
-        for sample in out.iter_mut().take(available * self.channels) {
-            let value = self.buffer.pop_front().unwrap_or(0.0) * gain;
-            *sample = value;
-            self.peak = self.peak.max(value.abs());
+        for sample in out.iter_mut() {
+            *sample *= gain;
+            self.peak = self.peak.max(sample.abs());
         }
-        for sample in out.iter_mut().skip(available * self.channels) {
-            *sample = 0.0;
-        }
-        available == frames
-    }
-
-    /// 复制最后一帧，补上手机时钟偏慢造成的缺口。
-    fn insert_one_frame(&mut self) {
-        let last: Vec<f32> = if self.buffer.is_empty() {
-            vec![0.0; self.channels]
-        } else {
-            self.buffer
-                .iter()
-                .rev()
-                .take(self.channels)
-                .rev()
-                .copied()
-                .collect()
-        };
-        self.buffer.extend(last);
-        self.inserted_frames += 1;
-    }
-
-    fn ms_to_frames(&self, ms: usize) -> usize {
-        (self.sample_rate * ms / 1000).max(1)
+        full
     }
 }
 
@@ -269,7 +264,13 @@ pub fn soft_limit(sample: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
+    use crate::audio::asrc::TARGET_MS;
+
+    /// 目标水位的帧数；lane 需要先攒够它才会出声。
+    const PRE: usize = 48_000 * TARGET_MS / 1000;
 
     fn mono_mixer() -> Mixer {
         Mixer::new(1, 48_000)
@@ -278,8 +279,8 @@ mod tests {
     #[test]
     fn two_lanes_sum() {
         let mut mixer = mono_mixer();
-        mixer.ensure_lane(1).push(&vec![0.25; 480]);
-        mixer.ensure_lane(2).push(&vec![0.25; 480]);
+        mixer.ensure_lane(1).push(&vec![0.25; PRE + 480]);
+        mixer.ensure_lane(2).push(&vec![0.25; PRE + 480]);
 
         let out = mixer.mix().to_vec();
 
@@ -290,8 +291,8 @@ mod tests {
     #[test]
     fn soft_limiter_keeps_sum_below_one() {
         let mut mixer = mono_mixer();
-        mixer.ensure_lane(1).push(&vec![0.9; 480]);
-        mixer.ensure_lane(2).push(&vec![0.9; 480]);
+        mixer.ensure_lane(1).push(&vec![0.9; PRE + 480]);
+        mixer.ensure_lane(2).push(&vec![0.9; PRE + 480]);
 
         let out = mixer.mix().to_vec();
 
@@ -303,7 +304,7 @@ mod tests {
     #[test]
     fn missing_lane_is_silence() {
         let mut mixer = mono_mixer();
-        mixer.ensure_lane(1).push(&vec![0.4; 480]);
+        mixer.ensure_lane(1).push(&vec![0.4; PRE + 480]);
 
         let out = mixer.mix().to_vec();
 
@@ -313,9 +314,9 @@ mod tests {
     #[test]
     fn gain_and_mute_apply_per_lane() {
         let mut mixer = mono_mixer();
-        mixer.ensure_lane(1).push(&vec![0.2; 480]);
+        mixer.ensure_lane(1).push(&vec![0.2; PRE + 480]);
         mixer.ensure_lane(1).set_gain(2.0);
-        mixer.ensure_lane(2).push(&vec![0.2; 480]);
+        mixer.ensure_lane(2).push(&vec![0.2; PRE + 480]);
         mixer.ensure_lane(2).set_muted(true);
 
         let out = mixer.mix().to_vec();
@@ -324,31 +325,81 @@ mod tests {
     }
 
     #[test]
-    fn overflow_trims_to_target() {
+    fn backlog_trims_to_target() {
         let mut lane = SessionLane::new(1, 48_000);
         lane.push(&vec![0.1; 48_000 * 200 / 1000]);
 
         // 200 ms 超过 150 ms 上限，丢到 60 ms 目标水位。
-        assert_eq!(lane.buffered_frames(), 48_000 * TARGET_MS / 1000);
+        assert_eq!(lane.buffered_frames(), PRE);
         assert_eq!(
-            lane.dropped_frames,
+            lane.dropped_frames(),
             (48_000 * (200 - TARGET_MS) / 1000) as u64
         );
     }
 
     #[test]
-    fn underflow_inserts_one_frame() {
+    fn lane_waits_for_prefill_before_playing() {
+        let mut lane = SessionLane::new(1, 48_000);
+        lane.push(&vec![0.5; 480]);
+
+        let mut out = vec![1.0; 480];
+        assert!(!lane.take(480, &mut out));
+        assert!(out.iter().all(|sample| *sample == 0.0));
+
+        lane.push(&vec![0.5; PRE - 480]);
+        assert!(lane.take(480, &mut out));
+        assert!(out.iter().all(|sample| (*sample - 0.5).abs() < 1e-6));
+    }
+
+    #[test]
+    fn underrun_outputs_silence_and_recovers() {
         let mut lane = SessionLane::new(2, 48_000);
-        lane.push(&[0.5, -0.5, 0.5, -0.5]);
+        let stereo = vec![0.25; PRE * 2];
+        lane.push(&stereo);
 
         let mut out = vec![0.0; 480 * 2];
-        let full = lane.take(480, &mut out);
+        assert!(lane.take(480, &mut out));
 
-        assert!(!full);
-        assert_eq!(lane.inserted_frames, 1);
-        // 已有一帧 + 复制的一帧，随后全部补零。
-        assert_eq!(&out[..6], &[0.5, -0.5, 0.5, -0.5, 0.5, -0.5]);
-        assert!(out[6..].iter().all(|sample| *sample == 0.0));
+        let mut drained = false;
+        for _ in 0..40 {
+            if !lane.take(480, &mut out) {
+                drained = true;
+                break;
+            }
+        }
+        assert!(drained);
+        assert_eq!(*out.last().unwrap_or(&1.0), 0.0);
+        assert!(lane.underrun_frames() > 0);
+
+        lane.push(&stereo);
+        assert!(lane.take(480, &mut out));
+        assert!(out.iter().all(|sample| (*sample - 0.25).abs() < 1e-6));
+    }
+
+    #[test]
+    fn timed_push_fills_lost_packets() {
+        let mut lane = SessionLane::new(1, 48_000);
+        let start = Instant::now();
+        lane.push_timed(
+            &vec![0.5; 960],
+            PacketTiming {
+                seq: 1,
+                capture_ts_ns: 1_000_000_000,
+            },
+            start,
+        );
+        // seq 1 -> 3：中间丢了一个包，按当前包长补静音。
+        lane.push_timed(
+            &vec![0.5; 960],
+            PacketTiming {
+                seq: 3,
+                capture_ts_ns: 1_040_000_000,
+            },
+            start + Duration::from_millis(40),
+        );
+
+        assert_eq!(lane.buffered_frames(), 960 * 3);
+        assert_eq!(lane.gap_filled_frames(), 960);
     }
 
     #[test]
@@ -380,9 +431,9 @@ mod tests {
     #[test]
     fn levels_track_peaks_after_gain_and_reset_on_read() {
         let mut mixer = mono_mixer();
-        mixer.ensure_lane(1).push(&vec![0.2; 480]);
+        mixer.ensure_lane(1).push(&vec![0.2; PRE + 480]);
         mixer.ensure_lane(1).set_gain(1.5);
-        mixer.ensure_lane(2).push(&vec![0.4; 480]);
+        mixer.ensure_lane(2).push(&vec![0.4; PRE + 480]);
         mixer.ensure_lane(2).set_muted(true);
 
         mixer.mix();
@@ -405,7 +456,11 @@ mod tests {
     #[test]
     fn levels_cover_all_channels() {
         let mut mixer = Mixer::new(2, 48_000);
-        mixer.ensure_lane(1).push(&[0.1, -0.8, 0.2, -0.3]);
+        let mut samples = vec![0.1; PRE * 2];
+        samples[10] = -0.8;
+        samples[11] = 0.2;
+        samples[12] = -0.3;
+        mixer.ensure_lane(1).push(&samples);
 
         mixer.mix();
 

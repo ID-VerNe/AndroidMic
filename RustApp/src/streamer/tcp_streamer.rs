@@ -18,6 +18,7 @@ use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
 use crate::{
     audio::{
+        asrc::PacketTiming,
         mixer::{MIX_TICK_MS, Mixer, interleave},
         process::{ProcessCache, process_audio_packet_buffer},
     },
@@ -1282,18 +1283,25 @@ impl TcpStreamer {
         }
     }
 
-    /// 混音路径：把一路音频处理到输出格式后写入它自己的 lane。
+    /// 混音路径：把一路音频处理到输出格式后写入它自己的 lane，并把 `seq` /
+    /// `capture_ts_ns` 交给该路的时间线跟踪器。
     fn push_mixed_packet(&mut self, position: usize, packet: AudioPacketMessage) {
+        // 解码/降噪之前的到达时刻，避免处理耗时污染时钟跟踪。
+        let arrival = Instant::now();
         let params = self.stream_config.audio_params.clone();
         let channels = params.target_format.channel_count.to_number() as usize;
         let session = &mut self.sessions[position];
         let id = session.id;
+        let timing = PacketTiming {
+            seq: packet.seq,
+            capture_ts_ns: packet.capture_ts_ns,
+        };
 
         match process_audio_packet_buffer(&params, packet, &mut session.mix_cache) {
             Ok(buffer) => {
                 let interleaved = interleave(&buffer, channels);
                 if let Some(lane) = self.mixer.lane_mut(id) {
-                    lane.push(&interleaved);
+                    lane.push_timed(&interleaved, timing, arrival);
                 }
             }
             Err(e) => warn!("session {id} mixer packet dropped: {e}"),
@@ -1431,10 +1439,13 @@ impl TcpStreamer {
                 .filter_map(|id| {
                     let lane = self.mixer.lane_mut(id)?;
                     Some(format!(
-                        "{id}: buf={} drop={} ins={}",
-                        lane.buffered_frames(),
-                        lane.dropped_frames,
-                        lane.inserted_frames
+                        "{id}: buf={:.1}ms drift={:+.0}ppm step={:+.0}ppm drop={} under={} gap={}",
+                        lane.buffered_ms(),
+                        lane.drift_ppm(),
+                        lane.step_ppm(),
+                        lane.dropped_frames(),
+                        lane.underrun_frames(),
+                        lane.gap_filled_frames()
                     ))
                 })
                 .collect();
