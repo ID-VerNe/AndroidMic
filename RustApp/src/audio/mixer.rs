@@ -403,6 +403,17 @@ mod tests {
     }
 
     #[test]
+    fn levels_cover_all_channels() {
+        let mut mixer = Mixer::new(2, 48_000);
+        mixer.ensure_lane(1).push(&[0.1, -0.8, 0.2, -0.3]);
+
+        mixer.mix();
+
+        let levels = mixer.take_levels();
+        assert!((levels[0].1 - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
     fn empty_mixer_outputs_silence() {
         let mut mixer = mono_mixer();
 

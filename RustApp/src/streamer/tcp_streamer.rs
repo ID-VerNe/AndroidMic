@@ -716,9 +716,12 @@ impl TcpStreamer {
             // 混音刚启用：从当下开始计时，避免首帧按历史流逝时间一次灌入一大段。
             self.last_mix = Instant::now();
         }
-        if !was_empty && self.mixer.is_empty() {
-            // lane 全部移除：立刻推空电平，UI 不必等下一个上报周期。
-            self.report_mix_levels();
+        // 最后一个 lane 消失（断连/关闭混音/重建 Mixer）：立刻清零 UI 电平。
+        // 这里不能依赖 `was_empty`：`close_session` 可能已经先移除了 lane。
+        if self.mixer.is_empty() && !self.last_levels.is_empty() {
+            trace!("mix levels: cleared");
+            self.last_levels.clear();
+            self.pending.push_back(StreamerMsg::MixLevels(Vec::new()));
         }
         self.refresh_mix_devices();
     }
@@ -744,7 +747,7 @@ impl TcpStreamer {
             })
             .collect();
         if levels != self.last_levels {
-            debug!("mix levels: {levels:?}");
+            trace!("mix levels: {levels:?}");
             self.last_levels = levels.clone();
             self.pending.push_back(StreamerMsg::MixLevels(levels));
         }
