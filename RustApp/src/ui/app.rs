@@ -3,6 +3,7 @@ use std::{
     net::IpAddr,
 };
 
+use chrono::Local;
 use cpal::{
     Device, Host,
     traits::{DeviceTrait, HostTrait, StreamTrait},
@@ -44,6 +45,7 @@ use crate::{
         StreamerMsg, TransportPath,
     },
     ui::view::{SCROLLABLE_ID, about_window},
+    update::{UpdateCheck, UpdatePhase, UpdateState},
     utils::APP_ID,
     window_icon,
 };
@@ -399,6 +401,8 @@ pub struct AppState {
     pub system_tray_stream: Option<SystemTrayStream>,
     has_shown_minimize_notification: bool,
     launched_automatically: bool,
+    /// Windows 自动更新状态（其他平台不展示）。
+    pub update: UpdateState,
 }
 
 pub struct CustomWindow {
@@ -497,6 +501,26 @@ impl AppState {
         self.capture_link = CaptureLinkStatus::Inactive;
         self.capture_cmd_sent = None;
         self.sync_tray();
+    }
+
+    /// 发起一次 `latest.json` 检查。
+    fn start_update_check(&mut self) -> Task<AppMsg> {
+        self.update.phase = UpdatePhase::Checking;
+        let current = self.update.current_version.clone();
+        Task::perform(
+            async move { crate::update::check(&current).await },
+            |result| cosmic::Action::App(AppMsg::Config(ConfigMsg::UpdateCheckDone(result))),
+        )
+    }
+
+    /// 下载并校验安装包；成功后进入「已下载」状态，等待用户确认安装。
+    fn start_update_download(&mut self, check: UpdateCheck) -> Task<AppMsg> {
+        let asset = check.asset.clone();
+        self.update.phase = UpdatePhase::Downloading(check);
+        Task::perform(
+            async move { crate::update::download(&asset).await },
+            |result| cosmic::Action::App(AppMsg::Config(ConfigMsg::UpdateDownloadDone(result))),
+        )
     }
 
     fn update_audio_stream(&mut self) -> Task<AppMsg> {
@@ -902,6 +926,7 @@ impl Application for AppState {
             system_tray_stream,
             has_shown_minimize_notification: false,
             launched_automatically: flags.launched_automatically,
+            update: UpdateState::default(),
         };
 
         commands
@@ -1438,6 +1463,76 @@ impl Application for AppState {
                 ConfigMsg::TargetDevices(choices) => {
                     self.target_devices = choices;
                 }
+                ConfigMsg::CheckUpdate => {
+                    if !self.update.is_busy() {
+                        return self.start_update_check();
+                    }
+                }
+                ConfigMsg::DownloadUpdate => {
+                    if let UpdatePhase::Available(check) = &self.update.phase {
+                        let check = check.clone();
+                        return self.start_update_download(check);
+                    }
+                }
+                ConfigMsg::InstallUpdate => {
+                    #[cfg(target_os = "windows")]
+                    if let UpdatePhase::Ready { setup, .. } = &self.update.phase {
+                        let setup = setup.clone();
+                        let result = std::env::current_exe()
+                            .map_err(|e| format!("无法定位当前程序：{e}"))
+                            .and_then(|exe| {
+                                crate::update::updater::launch_installer(&setup, &exe)
+                            });
+                        match result {
+                            Ok(()) => {
+                                return Task::done(cosmic::Action::App(AppMsg::Exit));
+                            }
+                            Err(e) => {
+                                error!("failed to launch updater: {e}");
+                                self.update.phase = UpdatePhase::Failed { message: e };
+                            }
+                        }
+                    }
+                }
+                ConfigMsg::UpdateCheckDone(result) => {
+                    self.update.last_checked = Some(Local::now());
+                    match result {
+                        Ok(Some(check)) => {
+                            info!(
+                                "update available: {} -> {}",
+                                self.update.current_version, check.version
+                            );
+                            self.update.phase = UpdatePhase::Available(check);
+                        }
+                        Ok(None) => {
+                            self.update.phase = UpdatePhase::UpToDate;
+                        }
+                        Err(e) => {
+                            // 定时检查失败只记日志，不打扰用户。
+                            warn!("update check failed: {e}");
+                            self.update.phase = UpdatePhase::Failed { message: e };
+                        }
+                    }
+                }
+                ConfigMsg::UpdateDownloadDone(result) => {
+                    let version = match &self.update.phase {
+                        UpdatePhase::Downloading(check) => check.version.to_string(),
+                        _ => String::new(),
+                    };
+                    match result {
+                        Ok(setup) if !version.is_empty() => {
+                            info!("update downloaded: {version} -> {setup:?}");
+                            self.update.phase = UpdatePhase::Ready { version, setup };
+                        }
+                        Ok(_) => {
+                            self.update.phase = UpdatePhase::Idle;
+                        }
+                        Err(e) => {
+                            error!("update download failed: {e}");
+                            self.update.phase = UpdatePhase::Failed { message: e };
+                        }
+                    }
+                }
             },
             AppMsg::HideWindow => {
                 let mut effects = Vec::new();
@@ -1558,6 +1653,12 @@ impl Application for AppState {
                     return self.open_main_window();
                 }
             }
+            AppMsg::ScheduledUpdateCheck => {
+                #[cfg(target_os = "windows")]
+                if !self.update.is_busy() {
+                    return self.start_update_check();
+                }
+            }
             AppMsg::Exit => {
                 return cosmic::iced_runtime::task::effect(cosmic::iced::runtime::Action::Exit);
             }
@@ -1624,6 +1725,10 @@ impl Application for AppState {
             ));
         }
 
+        // Windows：启动 30 秒后静默检查一次，之后每 24 小时一次。
+        #[cfg(target_os = "windows")]
+        subscriptions.push(Subscription::run(update_check_stream));
+
         Subscription::batch(subscriptions)
     }
 
@@ -1645,6 +1750,19 @@ impl Application for AppState {
         }
 
         None
+    }
+}
+
+/// 启动延迟检查 + 每 24 小时一次。检查本身失败只影响设置页状态。
+#[cfg(target_os = "windows")]
+fn update_check_stream() -> impl cosmic::iced::futures::Stream<Item = AppMsg> {
+    async_stream::stream! {
+        tokio::time::sleep(crate::update::CHECK_DELAY).await;
+        yield AppMsg::ScheduledUpdateCheck;
+        loop {
+            tokio::time::sleep(crate::update::CHECK_INTERVAL).await;
+            yield AppMsg::ScheduledUpdateCheck;
+        }
     }
 }
 

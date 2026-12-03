@@ -8,6 +8,7 @@ pub mod single_instance;
 pub mod start_at_login;
 pub mod streamer;
 pub mod ui;
+pub mod update;
 pub mod utils;
 
 #[macro_use]
