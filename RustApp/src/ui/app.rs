@@ -503,9 +503,9 @@ impl AppState {
         self.sync_tray();
     }
 
-    /// 发起一次 `latest.json` 检查。
-    fn start_update_check(&mut self) -> Task<AppMsg> {
-        self.update.phase = UpdatePhase::Checking;
+    /// 发起一次 `latest.json` 检查。`silent` 为定时检查：失败不改变展示状态。
+    fn start_update_check(&mut self, silent: bool) -> Task<AppMsg> {
+        self.update.begin_check(silent);
         let current = self.update.current_version.clone();
         Task::perform(
             async move { crate::update::check(&current).await },
@@ -1464,8 +1464,8 @@ impl Application for AppState {
                     self.target_devices = choices;
                 }
                 ConfigMsg::CheckUpdate => {
-                    if !self.update.is_busy() {
-                        return self.start_update_check();
+                    if self.update.can_check() {
+                        return self.start_update_check(false);
                     }
                 }
                 ConfigMsg::DownloadUpdate => {
@@ -1508,9 +1508,11 @@ impl Application for AppState {
                             self.update.phase = UpdatePhase::UpToDate;
                         }
                         Err(e) => {
-                            // 定时检查失败只记日志，不打扰用户。
+                            // 定时检查失败只记日志并保留原状态；手动检查才展示错误。
                             warn!("update check failed: {e}");
-                            self.update.phase = UpdatePhase::Failed { message: e };
+                            if !self.update.finish_silent_failure() {
+                                self.update.phase = UpdatePhase::Failed { message: e };
+                            }
                         }
                     }
                 }
@@ -1654,9 +1656,10 @@ impl Application for AppState {
                 }
             }
             AppMsg::ScheduledUpdateCheck => {
+                // 开发版不自动检查：避免 debug 包被正式安装包覆盖。
                 #[cfg(target_os = "windows")]
-                if !self.update.is_busy() {
-                    return self.start_update_check();
+                if !cfg!(debug_assertions) && self.update.can_check() {
+                    return self.start_update_check(true);
                 }
             }
             AppMsg::Exit => {

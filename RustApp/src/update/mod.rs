@@ -42,6 +42,10 @@ pub const INSTALLER_SILENT_ARG: &str = "/S";
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 const MANIFEST_MAX_BYTES: u64 = 256 * 1024;
+/// 安装包下载单独放宽超时，避免慢网下 30 秒总超时。
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// 安装包大小上限，防止异常响应把内存吃满。
+const INSTALLER_MAX_BYTES: u64 = 200 * 1024 * 1024;
 
 /// `latest.json` 的顶层结构。未知字段忽略，方便发布侧以后加字段。
 #[derive(Debug, Clone, Deserialize)]
@@ -95,6 +99,11 @@ pub struct UpdateState {
     pub phase: UpdatePhase,
     pub current_version: String,
     pub last_checked: Option<DateTime<Local>>,
+    /// 定时检查前的状态。静默检查失败时恢复它，避免把“已是最新/可更新”
+    /// 冲成错误提示。
+    phase_before_check: UpdatePhase,
+    /// 当前这次检查是否由定时任务触发。
+    silent_check: bool,
 }
 
 impl Default for UpdateState {
@@ -103,6 +112,8 @@ impl Default for UpdateState {
             phase: UpdatePhase::Idle,
             current_version: env!("CARGO_PKG_VERSION").to_string(),
             last_checked: None,
+            phase_before_check: UpdatePhase::Idle,
+            silent_check: false,
         }
     }
 }
@@ -114,6 +125,29 @@ impl UpdateState {
             &self.phase,
             UpdatePhase::Checking | UpdatePhase::Downloading(_)
         )
+    }
+
+    /// 是否允许再发起检查。已经下载完成时不允许：否则一次定时检查会把
+    /// `Ready` 覆盖掉，用户还得重新下载。
+    pub fn can_check(&self) -> bool {
+        !self.is_busy() && !matches!(&self.phase, UpdatePhase::Ready { .. })
+    }
+
+    /// 记录本次检查的来源并进入 `Checking`。
+    pub fn begin_check(&mut self, silent: bool) {
+        self.phase_before_check = self.phase.clone();
+        self.silent_check = silent;
+        self.phase = UpdatePhase::Checking;
+    }
+
+    /// 静默检查失败时回到检查前的状态；手动检查失败才展示错误。
+    pub fn finish_silent_failure(&mut self) -> bool {
+        if self.silent_check {
+            self.phase = std::mem::replace(&mut self.phase_before_check, UpdatePhase::Idle);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -311,33 +345,43 @@ async fn download_from_base(
     let client = http_client()?;
     let response = client
         .get(url)
+        .timeout(DOWNLOAD_TIMEOUT)
         .send()
         .await
         .map_err(|e| format!("下载安装包失败：{e}"))?;
     let response = response
         .error_for_status()
         .map_err(|e| format!("下载安装包失败：{e}"))?;
+    if response
+        .content_length()
+        .is_some_and(|len| len > INSTALLER_MAX_BYTES)
+    {
+        return Err("安装包过大，已拒绝".to_string());
+    }
     let bytes = response
         .bytes()
         .await
         .map_err(|e| format!("读取安装包失败：{e}"))?;
+    if bytes.len() as u64 > INSTALLER_MAX_BYTES {
+        return Err("安装包过大，已拒绝".to_string());
+    }
 
-    tokio::fs::write(&part_path, &bytes)
-        .await
-        .map_err(|e| format!("写入安装包失败：{e}"))?;
+    // 先校验再落盘：哈希不对的内容不会出现在更新目录里。
+    verify_sha256(&bytes, &expected)?;
 
-    if let Err(e) = verify_sha256(&bytes, &expected) {
+    if let Err(e) = tokio::fs::write(&part_path, &bytes).await {
         let _ = tokio::fs::remove_file(&part_path).await;
-        return Err(e);
+        return Err(format!("写入安装包失败：{e}"));
     }
 
     // Windows 上 rename 不会覆盖已存在的文件。
     if setup_path.exists() {
         let _ = tokio::fs::remove_file(&setup_path).await;
     }
-    tokio::fs::rename(&part_path, &setup_path)
-        .await
-        .map_err(|e| format!("保存安装包失败：{e}"))?;
+    if let Err(e) = tokio::fs::rename(&part_path, &setup_path).await {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err(format!("保存安装包失败：{e}"));
+    }
 
     Ok(setup_path)
 }
@@ -451,6 +495,37 @@ mod tests {
     }
 
     #[test]
+    fn ready_update_blocks_further_checks() {
+        let mut state = UpdateState::default();
+        state.phase = UpdatePhase::Ready {
+            version: "2.2.14".to_string(),
+            setup: PathBuf::from("setup.exe"),
+        };
+
+        assert!(!state.is_busy());
+        assert!(!state.can_check());
+    }
+
+    #[test]
+    fn silent_failure_restores_the_previous_phase() {
+        let mut state = UpdateState::default();
+        state.phase = UpdatePhase::UpToDate;
+        state.begin_check(true);
+
+        assert!(matches!(state.phase, UpdatePhase::Checking));
+        assert!(state.finish_silent_failure());
+        assert!(matches!(state.phase, UpdatePhase::UpToDate));
+    }
+
+    #[test]
+    fn manual_failure_keeps_the_error_for_the_ui() {
+        let mut state = UpdateState::default();
+        state.begin_check(false);
+
+        assert!(!state.finish_silent_failure());
+    }
+
+    #[test]
     fn updates_dir_is_a_child_of_cache_dir() {
         let dir = updates_dir().unwrap();
         assert!(dir.ends_with("updates"));
@@ -458,6 +533,10 @@ mod tests {
 
     /// 起一个只响应一次的本地 HTTP 服务，返回带结尾斜杠的地址。
     async fn serve_once(body: Vec<u8>) -> reqwest::Url {
+        serve_once_with_status("200 OK", body).await
+    }
+
+    async fn serve_once_with_status(status: &'static str, body: Vec<u8>) -> reqwest::Url {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -467,7 +546,7 @@ mod tests {
             let mut buffer = [0u8; 4096];
             let _ = socket.read(&mut buffer).await;
             let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
             let _ = socket.write_all(header.as_bytes()).await;
@@ -524,6 +603,29 @@ mod tests {
             .unwrap();
 
         assert!(found.is_none());
+    }
+
+    #[tokio::test]
+    async fn check_from_missing_manifest_is_an_error() {
+        let base = serve_once_with_status("404 Not Found", b"not found".to_vec()).await;
+
+        let error = check_from(base.join("latest.json").unwrap().as_str(), "2.2.13")
+            .await
+            .unwrap_err();
+
+        assert!(error.contains("latest.json 不存在"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn check_from_rejects_prerelease_versions() {
+        let body = br#"{"version":"2.2.14-beta.1","assets":{"windows":{"name":"setup.exe","sha256":"0000000000000000000000000000000000000000000000000000000000000000"}}}"#.to_vec();
+        let base = serve_once(body).await;
+
+        let error = check_from(base.join("latest.json").unwrap().as_str(), "2.2.13")
+            .await
+            .unwrap_err();
+
+        assert!(error.contains("prerelease"), "{error}");
     }
 
     #[tokio::test]

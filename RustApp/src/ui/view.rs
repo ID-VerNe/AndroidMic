@@ -750,10 +750,10 @@ fn update_section(app: &AppState) -> Element<'static, ConfigMsg> {
         None => fl!("update_never_checked"),
     };
 
-    let check_button = if update.is_busy() {
-        button::text(fl!("update_check"))
-    } else {
+    let check_button = if update.can_check() {
         button::text(fl!("update_check")).on_press(ConfigMsg::CheckUpdate)
+    } else {
+        button::text(fl!("update_check"))
     };
 
     let mut actions = row()
