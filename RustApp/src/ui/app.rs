@@ -1,4 +1,7 @@
-use std::fmt::{Debug, Display};
+use std::{
+    fmt::{Debug, Display},
+    net::IpAddr,
+};
 
 use cpal::{
     Device, Host,
@@ -22,7 +25,7 @@ use cosmic::{
 use cpal::HostId;
 
 use super::{
-    message::{AppMsg, ConfigMsg},
+    message::{AppMsg, ConfigMsg, TargetChoice},
     tray::{SystemTray, SystemTrayMsg, SystemTrayStream, TrayAction, TrayMenuState},
     view::{main_window, settings_window},
     wave::AudioWave,
@@ -33,11 +36,12 @@ use crate::{
     config::{
         AppTheme, AudioFormat, ChannelCount, Config, ConnectionMode, NetworkAdapter, SampleRate,
     },
-    fl, single_instance,
+    fl,
     on_demand::{WatcherStream, WatcherUpdate, spawn_watcher},
+    single_instance,
     streamer::{
-        self, CaptureLinkStatus, ConnectOption, DEFAULT_PC_PORT, StreamerCommand, StreamerMsg,
-        TransportPath,
+        self, CaptureLinkStatus, ClientInfo, ConnectOption, DEFAULT_PC_PORT, StreamerCommand,
+        StreamerMsg, TransportPath,
     },
     ui::view::{SCROLLABLE_ID, about_window},
     utils::APP_ID,
@@ -108,6 +112,52 @@ fn get_audio_devices(audio_host: &Host) -> Vec<AudioDevice> {
         .unwrap()
         .filter_map(|device| AudioDevice::new(device).ok())
         .collect()
+}
+
+/// 设置页的初始目标列表：当前配置 + 最近 LAN 客户端，等 `adb devices`
+/// 异步刷新后再补上设备型号。
+fn initial_target_choices(config: &Config) -> Vec<TargetChoice> {
+    let mut choices = vec![TargetChoice::AnyPhone];
+    for raw in &config.connection_target.preferred {
+        if let Some(choice) = TargetChoice::from_spec(raw)
+            && !choices.contains(&choice)
+        {
+            choices.push(choice);
+        }
+    }
+    for ip in &config.connection_target.recent_lan {
+        let choice = TargetChoice::Lan(*ip);
+        if !choices.contains(&choice) {
+            choices.push(choice);
+        }
+    }
+    choices
+}
+
+/// 刷新目标列表：`adb devices -l` + 最近 LAN 客户端。
+///
+/// `include_wireless` 只在手动 ADB 模式为 true；Auto 模式不会为无线调试
+/// 设备建 tunnel，列出它们只会得到永远无法命中的选项。
+async fn fetch_target_choices(
+    recent_lan: Vec<IpAddr>,
+    include_wireless: bool,
+) -> Vec<TargetChoice> {
+    let mut choices = vec![TargetChoice::AnyPhone];
+
+    #[cfg(feature = "adb")]
+    {
+        for (serial, model) in streamer::probe_adb_targets(!include_wireless).await {
+            choices.push(TargetChoice::Adb { serial, model });
+        }
+    }
+
+    for ip in recent_lan {
+        let choice = TargetChoice::Lan(ip);
+        if !choices.contains(&choice) {
+            choices.push(choice);
+        }
+    }
+    choices
 }
 
 /// capacity of the buffer between the network and the player, the player keeps
@@ -264,12 +314,10 @@ fn resolve_on_demand_view(
             WatcherState::Degraded => Some(OnDemandView::Degraded),
             _ => Some(OnDemandView::Standby),
         },
-        CaptureLinkStatus::Inactive | CaptureLinkStatus::Negotiating => {
-            match watcher_state {
-                WatcherState::Degraded => Some(OnDemandView::Degraded),
-                _ => Some(OnDemandView::Standby),
-            }
-        }
+        CaptureLinkStatus::Inactive | CaptureLinkStatus::Negotiating => match watcher_state {
+            WatcherState::Degraded => Some(OnDemandView::Degraded),
+            _ => Some(OnDemandView::Standby),
+        },
     }
 }
 
@@ -319,6 +367,12 @@ pub struct AppState {
     /// Transport the live connection actually arrived on (USB tunnel vs LAN),
     /// as reported by the transport, not read from the config.
     pub live_path: Option<TransportPath>,
+    /// 当前连接手机的身份；旧手机也会有一条合成信息。
+    pub live_client: Option<ClientInfo>,
+    /// 设置页“目标手机”下拉项，由 `adb devices -l` + 最近 LAN 客户端组成。
+    pub target_devices: Vec<TargetChoice>,
+    /// 设置页手动输入 LAN 目标的缓冲。
+    pub target_lan_input: String,
     /// Last explicitly chosen manual transport, restored when the user leaves
     /// `Automatic`. Kept separate so the policy choice does not erase it.
     pub manual_mode: ConnectionMode,
@@ -364,6 +418,17 @@ fn clear_window(window: &mut Option<CustomWindow>, id: window::Id) -> bool {
 }
 
 impl AppState {
+    /// 设置页当前选中的目标：取 `preferred` 的第一条，空列表是“任意手机”。
+    pub fn current_target_choice(&self) -> TargetChoice {
+        self.config
+            .data()
+            .connection_target
+            .preferred
+            .first()
+            .and_then(|raw| TargetChoice::from_spec(raw))
+            .unwrap_or(TargetChoice::AnyPhone)
+    }
+
     /// Send a command to the streamer without panicking. Returns `false` when
     /// the streamer is not ready or its channel has been closed; the caller is
     /// responsible for resetting the UI state in that case.
@@ -426,6 +491,7 @@ impl AppState {
     fn reset_stream_state(&mut self) {
         self.connection_state = ConnectionState::Default;
         self.live_path = None;
+        self.live_client = None;
         self.audio_stream = None;
         self.audio_wave.clear();
         self.capture_link = CaptureLinkStatus::Inactive;
@@ -503,6 +569,7 @@ impl AppState {
                     port: config.port,
                     keepalive: config.tcp_keepalive,
                     on_demand_enabled: config.on_demand_capture.enabled,
+                    target: config.connection_target.clone(),
                 }
             }
             ConnectionMode::Udp => {
@@ -522,20 +589,20 @@ impl AppState {
                 port: config.port,
                 keepalive: config.tcp_keepalive,
                 on_demand_enabled: config.on_demand_capture.enabled,
+                target: config.connection_target.clone(),
             },
             #[cfg(feature = "adb")]
             ConnectionMode::Auto => {
                 let fallback_ip = config.ip.or_else(|| local_ip_address::local_ip().ok());
                 if fallback_ip.is_none() {
-                    warn!(
-                        "no LAN address available: the phone can only reach this PC over USB"
-                    );
+                    warn!("no LAN address available: the phone can only reach this PC over USB");
                 }
                 ConnectOption::Auto {
                     port: config.port,
                     keepalive: config.tcp_keepalive,
                     on_demand_enabled: config.on_demand_capture.enabled,
                     fallback_ip,
+                    target: config.connection_target.clone(),
                 }
             }
             #[cfg(feature = "usb")]
@@ -585,18 +652,39 @@ impl AppState {
             ConnectionState::Default => fl!("state_disconnected"),
             ConnectionState::WaitingOnStatus => fl!("waiting"),
             ConnectionState::Listening => fl!("state_listening"),
-            ConnectionState::Connected => match self.live_path {
-                Some(TransportPath::Wired) => {
-                    let path = fl!("path_usb");
-                    fl!("state_connected_path", path = path)
+            ConnectionState::Connected => {
+                let path = match self.live_path {
+                    Some(TransportPath::Wired) => fl!("path_usb"),
+                    Some(TransportPath::Lan(ip)) => {
+                        let ip = ip.to_string();
+                        fl!("path_wifi", ip = ip)
+                    }
+                    None => String::new(),
+                };
+                let client = self
+                    .live_client
+                    .as_ref()
+                    .filter(|client| !client.name.trim().is_empty());
+
+                match client {
+                    Some(client) if client.fallback => fl!(
+                        "state_connected_fallback",
+                        name = client.name.clone(),
+                        path = path
+                    ),
+                    Some(client) => {
+                        fl!(
+                            "state_connected_client",
+                            name = client.name.clone(),
+                            path = path
+                        )
+                    }
+                    None => match self.live_path {
+                        Some(_) => fl!("state_connected_path", path = path),
+                        None => fl!("state_connected"),
+                    },
                 }
-                Some(TransportPath::Lan(ip)) => {
-                    let ip = ip.to_string();
-                    let path = fl!("path_wifi", ip = ip);
-                    fl!("state_connected_path", path = path)
-                }
-                None => fl!("state_connected"),
-            },
+            }
         }
     }
 
@@ -792,6 +880,9 @@ impl Application for AppState {
             audio_wave: AudioWave::new(),
             connection_state: ConnectionState::Default,
             live_path: None,
+            live_client: None,
+            target_devices: initial_target_choices(&config),
+            target_lan_input: String::new(),
             manual_mode: manual_mode_of(config.connection_mode),
             capture_link: CaptureLinkStatus::Inactive,
             watcher_state: WatcherState::Unknown,
@@ -930,6 +1021,7 @@ impl Application for AppState {
                 StreamerMsg::Error(e) => {
                     self.connection_state = ConnectionState::Default;
                     self.live_path = None;
+                    self.live_client = None;
                     self.audio_stream = None;
                     self.audio_wave.clear();
                     self.sync_tray();
@@ -955,6 +1047,7 @@ impl Application for AppState {
 
                     self.connection_state = ConnectionState::Listening;
                     self.live_path = None;
+                    self.live_client = None;
                     self.sync_tray();
 
                     if lost_wired_path {
@@ -980,6 +1073,7 @@ impl Application for AppState {
                     port: _,
                     mode: _,
                     path,
+                    client,
                 } => {
                     if let Some(audio_stream) = self.audio_stream.as_ref() {
                         if let Err(e) = audio_stream.stream.play() {
@@ -989,6 +1083,17 @@ impl Application for AppState {
 
                     self.connection_state = ConnectionState::Connected;
                     self.live_path = path;
+                    self.live_client = client.clone();
+                    if let Some(TransportPath::Lan(ip)) = path
+                        && !self
+                            .config
+                            .data()
+                            .connection_target
+                            .recent_lan
+                            .contains(&ip)
+                    {
+                        self.config.update(|c| c.connection_target.remember_lan(ip));
+                    }
                     self.sync_tray();
                     let status = self.status_text();
 
@@ -1101,9 +1206,19 @@ impl Application for AppState {
                     self.settings_window = Some(CustomWindow { window_id: new_id });
                     let set_window_title =
                         self.set_window_title(fl!("settings_window_title"), new_id);
+                    let config = self.config.data();
+                    let recent_lan = config.connection_target.recent_lan.clone();
+                    let include_wireless = config.connection_mode == ConnectionMode::Adb;
+                    let refresh_targets = Task::perform(
+                        fetch_target_choices(recent_lan, include_wireless),
+                        |choices| {
+                            cosmic::Action::App(AppMsg::Config(ConfigMsg::TargetDevices(choices)))
+                        },
+                    );
                     return command
                         .map(|_| cosmic::action::Action::None)
-                        .chain(set_window_title);
+                        .chain(set_window_title)
+                        .chain(refresh_targets);
                 }
             },
             AppMsg::Config(msg) => match msg {
@@ -1272,14 +1387,56 @@ impl Application for AppState {
                     self.config.update(|s| s.start_minimized = start_minimized);
                 }
                 ConfigMsg::OnDemandEnabled(enabled) => {
-                    self.config.update(|c| c.on_demand_capture.enabled = enabled);
+                    self.config
+                        .update(|c| c.on_demand_capture.enabled = enabled);
                 }
                 ConfigMsg::OnDemandEndpointInput(text) => {
                     self.on_demand_endpoint_input = text;
                 }
                 ConfigMsg::OnDemandEndpointSave => {
                     let endpoint = self.on_demand_endpoint_input.trim().to_owned();
-                    self.config.update(|c| c.on_demand_capture.endpoint_id = endpoint);
+                    self.config
+                        .update(|c| c.on_demand_capture.endpoint_id = endpoint);
+                }
+                ConfigMsg::TargetSelected(choice) => {
+                    let preferred: Vec<String> = choice.spec().into_iter().collect();
+                    self.config
+                        .update(|c| c.connection_target.preferred = preferred);
+                }
+                ConfigMsg::TargetFallbackAny(enabled) => {
+                    self.config
+                        .update(|c| c.connection_target.fallback_any = enabled);
+                }
+                ConfigMsg::TargetLanInput(text) => {
+                    self.target_lan_input = text;
+                }
+                ConfigMsg::TargetLanApply => match self.target_lan_input.trim().parse::<IpAddr>() {
+                    Ok(ip) => {
+                        self.config
+                            .update(|c| c.connection_target.preferred = vec![format!("lan:{ip}")]);
+                        let choice = TargetChoice::Lan(ip);
+                        if !self.target_devices.contains(&choice) {
+                            self.target_devices.push(choice);
+                        }
+                        self.target_lan_input.clear();
+                    }
+                    Err(_) => {
+                        return self.add_log(&fl!("target_lan_invalid"));
+                    }
+                },
+                ConfigMsg::RefreshTargetDevices => {
+                    let config = self.config.data();
+                    let recent_lan = config.connection_target.recent_lan.clone();
+                    let include_wireless = config.connection_mode == ConnectionMode::Adb;
+                    return Task::perform(
+                        fetch_target_choices(recent_lan, include_wireless),
+                        |choices| {
+                            cosmic::Action::App(AppMsg::Config(ConfigMsg::TargetDevices(choices)))
+                        },
+                    );
+                }
+                ConfigMsg::TargetDevices(choices) => {
+                    self.target_devices = choices;
                 }
             },
             AppMsg::HideWindow => {
@@ -1689,11 +1846,7 @@ mod capture_cmd_tests {
             .collect()
     }
 
-    fn cmds_for(
-        sent: Option<CaptureCmdState>,
-        next: CaptureCmdState,
-        force: bool,
-    ) -> Vec<String> {
+    fn cmds_for(sent: Option<CaptureCmdState>, next: CaptureCmdState, force: bool) -> Vec<String> {
         capture_cmds_for(sent, next, force)
             .iter()
             .map(|c| format!("{c:?}"))

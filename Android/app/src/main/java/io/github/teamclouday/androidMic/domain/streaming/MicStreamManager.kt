@@ -13,22 +13,25 @@ class MicStreamManager(
     scope: CoroutineScope,
     val mode: Mode,
     ip: String?,
-    port: Int?
+    port: Int?,
+    /** 持久化手机 UUID；PC 目标锁定用它区分两台手机。 */
+    clientId: String = "",
+    clientName: String = "",
 ) {
 
     private var streamer: Streamer = when (mode) {
         Mode.WIFI -> {
-            TcpStreamer.wifi(ctx, scope, ip!!, port!!)
+            TcpStreamer.wifi(ctx, scope, ip!!, port!!, clientId, clientName)
         }
 
         Mode.ADB -> {
-            TcpStreamer.adb(scope, port!!)
+            TcpStreamer.adb(scope, port!!, clientId, clientName)
         }
 
         // Loopback tunnel first, configured LAN address as the fallback; a
         // blank LAN address is the documented USB-only state.
         Mode.AUTO -> {
-            TcpStreamer.auto(scope, ip, port!!)
+            TcpStreamer.auto(scope, ip, port!!, clientId, clientName)
         }
 
         Mode.USB -> {

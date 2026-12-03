@@ -42,6 +42,8 @@ class AppPreferences(
     val audioFormat = enumPreference("audioFormat", AudioFormat.I16)
     val audioSource = enumPreference("audioSource", AudioSource.Mic)
 
+    /** 首次连接时生成并持久化，PC 用它在多台手机中锁定目标。 */
+    val clientId = stringPreference("clientId", "")
 }
 
 enum class AudioSource {

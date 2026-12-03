@@ -1,3 +1,5 @@
+use std::{fmt::Display, net::IpAddr};
+
 use super::app::AudioDevice;
 use super::tray::SystemTrayMsg;
 use crate::{
@@ -5,10 +7,55 @@ use crate::{
         AppTheme, AudioEffect, AudioFormat, ChannelCount, ConnectionMode, DenoiseKind,
         NetworkAdapter, SampleRate,
     },
+    fl,
     on_demand::WatcherUpdate,
     streamer::StreamerMsg,
 };
 use cosmic::iced::window;
+
+/// 设置页“目标手机”下拉项。`AnyPhone` 对应清空 `preferred`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TargetChoice {
+    AnyPhone,
+    Adb { serial: String, model: String },
+    Lan(IpAddr),
+}
+
+impl TargetChoice {
+    pub fn spec(&self) -> Option<String> {
+        match self {
+            TargetChoice::AnyPhone => None,
+            TargetChoice::Adb { serial, .. } => Some(format!("adb:{serial}")),
+            TargetChoice::Lan(ip) => Some(format!("lan:{ip}")),
+        }
+    }
+
+    /// 从配置字符串还原下拉项；`id:` 目标不在 UI 中编辑，返回 None。
+    pub fn from_spec(raw: &str) -> Option<Self> {
+        let (kind, value) = raw.trim().split_once(':')?;
+        match kind.trim().to_ascii_lowercase().as_str() {
+            "adb" if !value.trim().is_empty() => Some(TargetChoice::Adb {
+                serial: value.trim().to_string(),
+                model: String::new(),
+            }),
+            "lan" => value.trim().parse().ok().map(TargetChoice::Lan),
+            _ => None,
+        }
+    }
+}
+
+impl Display for TargetChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TargetChoice::AnyPhone => write!(f, "{}", fl!("target_any_phone")),
+            TargetChoice::Adb { serial, model } if model.trim().is_empty() => {
+                write!(f, "{serial}")
+            }
+            TargetChoice::Adb { serial, model } => write!(f, "{model} ({serial})"),
+            TargetChoice::Lan(ip) => write!(f, "LAN {ip}"),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum AppMsg {
@@ -65,6 +112,12 @@ pub enum ConfigMsg {
     OnDemandEnabled(bool),
     OnDemandEndpointInput(String),
     OnDemandEndpointSave,
+    TargetSelected(TargetChoice),
+    TargetFallbackAny(bool),
+    TargetLanInput(String),
+    TargetLanApply,
+    RefreshTargetDevices,
+    TargetDevices(Vec<TargetChoice>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Copy)]

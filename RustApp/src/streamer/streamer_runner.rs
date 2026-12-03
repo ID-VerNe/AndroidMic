@@ -11,7 +11,7 @@ use std::net::IpAddr;
 use tokio::sync::mpsc::{self, Sender};
 
 use crate::audio::{AudioProcessParams, playout::PlayoutWriter};
-use crate::config::{ConnectionMode, TcpKeepaliveConfig};
+use crate::config::{ConnectionMode, ConnectionTargetConfig, TcpKeepaliveConfig};
 use crate::streamer::{StreamerTrait, WriteError};
 
 use super::{AudioStream, ConnectError, DummyStreamer, Streamer, tcp_streamer, udp_streamer};
@@ -23,6 +23,7 @@ pub enum ConnectOption {
         port: u16,
         keepalive: TcpKeepaliveConfig,
         on_demand_enabled: bool,
+        target: ConnectionTargetConfig,
     },
     Udp {
         ip: IpAddr,
@@ -33,6 +34,7 @@ pub enum ConnectOption {
         port: u16,
         keepalive: TcpKeepaliveConfig,
         on_demand_enabled: bool,
+        target: ConnectionTargetConfig,
     },
     /// One wildcard listener for both paths: `adb reverse` for a wired device,
     /// the LAN for everything else.
@@ -43,6 +45,7 @@ pub enum ConnectOption {
         on_demand_enabled: bool,
         /// LAN address handed to the phone so it can fall back after an unplug.
         fallback_ip: Option<IpAddr>,
+        target: ConnectionTargetConfig,
     },
     #[cfg(feature = "usb")]
     Usb,
@@ -57,6 +60,22 @@ pub enum TransportPath {
     Wired,
     /// Wi-Fi / LAN peer at this address.
     Lan(IpAddr),
+}
+
+/// 一台已连接手机的可读身份。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientInfo {
+    pub client_id: String,
+    pub name: String,
+    pub model: String,
+    /// `usb` / `lan`，来自手机自报，或由对端地址推导。
+    pub transport_hint: String,
+    /// 是否命中 `connection_target.preferred`。
+    pub is_target: bool,
+    /// 是否是目标不可用时的 fallback 接入。
+    pub fallback: bool,
+    /// 命中的候选（`adb:...` / `lan:...` / `id:...`）。
+    pub matched_by: Option<String>,
 }
 
 /// On-demand capture negotiation state reported by the transport.
@@ -174,6 +193,8 @@ pub enum StreamerMsg {
         mode: ConnectionMode,
         /// Live transport of this connection, when the streamer knows it.
         path: Option<TransportPath>,
+        /// 手机身份；旧手机没有 `ClientHello` 时为合成信息。
+        client: Option<ClientInfo>,
     },
     Ready(Sender<StreamerCommand>),
     /// On-demand capture negotiation result for the current connection.
@@ -240,12 +261,15 @@ pub fn sub() -> impl Stream<Item = StreamerMsg> {
                                             port,
                                             keepalive,
                                             on_demand_enabled,
+                                            target,
                                         } => tcp_streamer::new(
                                             ip,
                                             port,
                                             stream_config,
                                             keepalive,
                                             on_demand_enabled,
+                                            target,
+                                            Default::default(),
                                         )
                                         .await
                                         .map(Streamer::from),
@@ -254,33 +278,33 @@ pub fn sub() -> impl Stream<Item = StreamerMsg> {
                                             port,
                                             keepalive,
                                             on_demand_enabled,
-                                        } => {
-                                            crate::streamer::adb_streamer::new(
-                                                port,
-                                                stream_config,
-                                                keepalive,
-                                                on_demand_enabled,
-                                            )
-                                            .await
-                                            .map(Streamer::from)
-                                        }
+                                            target,
+                                        } => crate::streamer::adb_streamer::new(
+                                            port,
+                                            stream_config,
+                                            keepalive,
+                                            on_demand_enabled,
+                                            target,
+                                        )
+                                        .await
+                                        .map(Streamer::from),
                                         #[cfg(feature = "adb")]
                                         ConnectOption::Auto {
                                             port,
                                             keepalive,
                                             on_demand_enabled,
                                             fallback_ip,
-                                        } => {
-                                            crate::streamer::auto_streamer::new(
-                                                port,
-                                                stream_config,
-                                                keepalive,
-                                                on_demand_enabled,
-                                                fallback_ip,
-                                            )
-                                            .await
-                                            .map(Streamer::from)
-                                        }
+                                            target,
+                                        } => crate::streamer::auto_streamer::new(
+                                            port,
+                                            stream_config,
+                                            keepalive,
+                                            on_demand_enabled,
+                                            fallback_ip,
+                                            target,
+                                        )
+                                        .await
+                                        .map(Streamer::from),
                                         ConnectOption::Udp { ip, port } => {
                                             udp_streamer::new(ip, port, stream_config)
                                                 .await

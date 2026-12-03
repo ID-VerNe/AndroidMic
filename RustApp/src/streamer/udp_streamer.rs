@@ -85,6 +85,7 @@ impl StreamerTrait for UdpStreamer {
                 port: Some(self.port),
                 mode: ConnectionMode::Udp,
                 path: None,
+                client: None,
             }
         }
     }
@@ -185,6 +186,7 @@ impl StreamerTrait for UdpStreamer {
                                             port: Some(self.port),
                                             mode: ConnectionMode::Udp,
                                             path: None,
+                                            client: None,
                                         }))
                                     } else {
                                         Ok(message)

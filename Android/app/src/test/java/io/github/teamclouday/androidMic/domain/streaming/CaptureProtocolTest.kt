@@ -82,4 +82,72 @@ class CaptureProtocolTest {
     fun `empty payload parses to null`() {
         assertNull(parseCaptureEnvelope(ByteArray(0)))
     }
+
+    @Test
+    fun `identity request envelope parses`() {
+        val envelope = Messages.CaptureEnvelope.newBuilder()
+            .setIdentityRequest(Messages.IdentityRequest.getDefaultInstance())
+            .build()
+
+        assertTrue(parseCaptureEnvelope(envelope.toByteArray()) is CaptureMessage.IdentityRequest)
+    }
+
+    @Test
+    fun `reject envelope parses the reason`() {
+        val envelope = Messages.CaptureEnvelope.newBuilder()
+            .setReject(
+                Messages.CaptureReject.newBuilder()
+                    .setReason(Messages.RejectReason.NOT_TARGET)
+                    .build()
+            )
+            .build()
+
+        val parsed = parseCaptureEnvelope(envelope.toByteArray()) as CaptureMessage.Reject
+        assertEquals(Messages.RejectReason.NOT_TARGET_VALUE, parsed.reason)
+    }
+
+    @Test
+    fun `client hello is magic prefixed and round trips`() {
+        val payload = buildClientHello("phone-uuid", "MI 9", "MI 9", "usb")
+
+        assertTrue(hasIdentityMagic(payload))
+        val hello = Messages.ClientHello.parseFrom(
+            payload.copyOfRange(CaptureMessage.IDENTITY_MAGIC.size, payload.size)
+        )
+        assertEquals("phone-uuid", hello.clientId)
+        assertEquals("MI 9", hello.name)
+        assertEquals("MI 9", hello.model)
+        assertEquals("usb", hello.transportHint)
+        assertEquals(CaptureMessage.IDENTITY_PROTOCOL_VERSION, hello.protocolVersion)
+    }
+
+    @Test
+    fun `identity reject is magic prefixed and parses`() {
+        val reject = Messages.CaptureReject.newBuilder()
+            .setReason(Messages.RejectReason.NOT_TARGET)
+            .build()
+        val payload = CaptureMessage.IDENTITY_MAGIC + reject.toByteArray()
+
+        assertEquals(Messages.RejectReason.NOT_TARGET_VALUE, parseIdentityReject(payload))
+    }
+
+    @Test
+    fun `audio-like payload is not an identity frame`() {
+        val audio = Messages.AudioPacketMessage.newBuilder()
+            .setSampleRate(48000)
+            .setAudioFormat(2)
+            .setChannelCount(1)
+            .build()
+            .toByteArray()
+
+        assertFalse(hasIdentityMagic(audio))
+        assertNull(parseIdentityReject(audio))
+    }
+
+    @Test
+    fun `malformed identity body parses to null`() {
+        val payload = CaptureMessage.IDENTITY_MAGIC + byteArrayOf(0x0A, 0x7F)
+
+        assertNull(parseIdentityReject(payload))
+    }
 }

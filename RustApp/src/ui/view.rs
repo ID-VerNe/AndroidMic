@@ -16,14 +16,14 @@ use cpal::traits::DeviceTrait;
 
 use super::{
     app::{AppState, ConnectionState, OnDemandView},
-    message::{AppMsg, ConfigMsg},
+    message::AppMsg,
 };
 use crate::{
     config::{
         AppTheme, AudioEffect, AudioFormat, ChannelCount, ConnectionMode, DenoiseKind, SampleRate,
     },
     fl,
-    ui::message::MenuMsg,
+    ui::message::{ConfigMsg, MenuMsg},
     utils::APP,
     widget_icon_button, widget_icon_handle,
 };
@@ -243,12 +243,9 @@ fn connection_type(app: &AppState) -> Element<'_, AppMsg> {
     {
         modes = modes
             .push(
-                radio(
-                    text(fl!("connection_auto")),
-                    true,
-                    Some(auto),
-                    |_| AppMsg::ChangeConnectionMode(ConnectionMode::Auto),
-                )
+                radio(text(fl!("connection_auto")), true, Some(auto), |_| {
+                    AppMsg::ChangeConnectionMode(ConnectionMode::Auto)
+                })
                 .width(Length::Fill),
             )
             .push_maybe(auto.then(|| text::caption(fl!("connection_auto_hint"))))
@@ -427,6 +424,56 @@ pub fn settings_window(app: &AppState) -> Element<'_, ConfigMsg> {
             )
             .push(
                 settings::section()
+                    .title(fl!("settings_target_phone"))
+                    .add(
+                        row()
+                            .width(Length::Fill)
+                            .align_y(Vertical::Center)
+                            .spacing(5)
+                            .push(
+                                pick_list(
+                                    app.target_devices.clone(),
+                                    Some(app.current_target_choice()),
+                                    ConfigMsg::TargetSelected,
+                                )
+                                .width(Length::Fill),
+                            )
+                            .push(
+                                widget_icon_button!("refresh24")
+                                    .on_press(ConfigMsg::RefreshTargetDevices)
+                                    .class(cosmic::theme::Button::Text)
+                                    .width(Length::Shrink),
+                            ),
+                    )
+                    .add(
+                        row()
+                            .width(Length::Fill)
+                            .align_y(Vertical::Center)
+                            .push(text(fl!("settings_target_fallback")))
+                            .push(horizontal_space())
+                            .push(
+                                toggler(config.connection_target.fallback_any)
+                                    .on_toggle(ConfigMsg::TargetFallbackAny),
+                            ),
+                    )
+                    .add(
+                        row()
+                            .width(Length::Fill)
+                            .align_y(Vertical::Center)
+                            .spacing(5)
+                            .push(text(fl!("settings_target_lan")))
+                            .push(horizontal_space())
+                            .push(
+                                text_input("", &app.target_lan_input)
+                                    .on_input(ConfigMsg::TargetLanInput)
+                                    .width(Length::Fixed(150.0)),
+                            )
+                            .push(button::text(fl!("save")).on_press(ConfigMsg::TargetLanApply)),
+                    )
+                    .add(text::caption(fl!("settings_target_hint"))),
+            )
+            .push(
+                settings::section()
                     .title(fl!("on_demand"))
                     .add(
                         row()
@@ -451,8 +498,7 @@ pub fn settings_window(app: &AppState) -> Element<'_, ConfigMsg> {
                                     .width(Length::Fixed(150.0)),
                             )
                             .push(
-                                button::text(fl!("save"))
-                                    .on_press(ConfigMsg::OnDemandEndpointSave),
+                                button::text(fl!("save")).on_press(ConfigMsg::OnDemandEndpointSave),
                             )
                     })),
             )

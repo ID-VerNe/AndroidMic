@@ -59,6 +59,7 @@
     <string name="unprocessed_not_supported">此设备不支持未处理音频源，已改用语音识别</string>
 
     <string name="device_disconnected">设备已断开连接</string>
+    <string name="pc_rejected_other_phone">电脑已锁定其他手机</string>
     <string name="recording_stopped">已停止录制</string>
 
     <!--

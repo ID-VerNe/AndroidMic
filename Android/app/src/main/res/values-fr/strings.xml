@@ -52,6 +52,7 @@
     <string name="unprocessed_not_supported">La source audio non traitée n\'est pas prise en charge par cet appareil, utilisation de la reconnaissance vocale</string>
 
     <string name="device_disconnected">Appareil déconnecté</string>
+    <string name="pc_rejected_other_phone">Le PC est verrouillé sur un autre téléphone</string>
     <string name="recording_stopped">Arrêt de l\'enregistrement</string>
 
 

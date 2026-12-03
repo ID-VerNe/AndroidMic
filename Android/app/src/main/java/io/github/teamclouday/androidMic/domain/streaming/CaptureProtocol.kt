@@ -16,11 +16,22 @@ sealed interface CaptureMessage {
 
     data class Control(val enabled: Boolean) : CaptureMessage
 
+    /** PC asks for the persistent phone identity (new PC builds only). */
+    data object IdentityRequest : CaptureMessage
+
+    /** PC refused this phone, usually because another phone is the target. */
+    data class Reject(val reason: Int) : CaptureMessage
+
     companion object {
         const val PROTOCOL_VERSION = 1
 
         /** capability bit 0: on-demand capture supported by the phone */
         const val CAPABILITY_ON_DEMAND = 1
+
+        /** 身份帧魔数，与 PC 端 `IDENTITY_MAGIC` 保持一致 */
+        val IDENTITY_MAGIC = byteArrayOf(0x41, 0x4D, 0x49, 0x44) // "AMID"
+
+        const val IDENTITY_PROTOCOL_VERSION = 1
 
         // control frames are tiny; guard against a bogus length prefix
         const val MAX_CONTROL_FRAME_PAYLOAD = 1024
@@ -57,9 +68,57 @@ fun parseCaptureEnvelope(payload: ByteArray): CaptureMessage? {
         Messages.CaptureEnvelope.PayloadCase.CONTROL ->
             CaptureMessage.Control(envelope.control.enabled)
 
+        Messages.CaptureEnvelope.PayloadCase.IDENTITY_REQUEST ->
+            CaptureMessage.IdentityRequest
+
+        Messages.CaptureEnvelope.PayloadCase.REJECT ->
+            CaptureMessage.Reject(envelope.reject.reasonValue)
+
+        // 手机端不会收到 PC 的 ClientHello；未知/不适用字段一律忽略。
+        Messages.CaptureEnvelope.PayloadCase.CLIENT_HELLO,
         Messages.CaptureEnvelope.PayloadCase.PAYLOAD_NOT_SET,
         null -> null
     }
+}
+
+/** True when the payload is a magic-prefixed identity frame (ClientHello / Reject). */
+fun hasIdentityMagic(payload: ByteArray): Boolean =
+    payload.size >= CaptureMessage.IDENTITY_MAGIC.size &&
+        CaptureMessage.IDENTITY_MAGIC.indices.all {
+            payload[it] == CaptureMessage.IDENTITY_MAGIC[it]
+        }
+
+/**
+ * Build a magic-prefixed ClientHello. The magic keeps it from ever being
+ * mistaken for an audio packet by an older PC; new PCs only ask for it.
+ */
+fun buildClientHello(
+    clientId: String,
+    name: String,
+    model: String,
+    transportHint: String,
+): ByteArray {
+    val hello = Messages.ClientHello.newBuilder()
+        .setClientId(clientId)
+        .setName(name)
+        .setModel(model)
+        .setTransportHint(transportHint)
+        .setProtocolVersion(CaptureMessage.IDENTITY_PROTOCOL_VERSION)
+        .build()
+
+    return CaptureMessage.IDENTITY_MAGIC + hello.toByteArray()
+}
+
+/** Parse a magic-prefixed CaptureReject; null when the frame is not a valid reject. */
+fun parseIdentityReject(payload: ByteArray): Int? {
+    if (!hasIdentityMagic(payload)) return null
+    val body = payload.copyOfRange(CaptureMessage.IDENTITY_MAGIC.size, payload.size)
+    val reject = try {
+        Messages.CaptureReject.parseFrom(body)
+    } catch (_: InvalidProtocolBufferException) {
+        return null
+    }
+    return reject.reasonValue
 }
 
 /** Frame a payload with the 4-byte big-endian length prefix used on the wire. */
