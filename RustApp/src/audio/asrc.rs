@@ -25,11 +25,11 @@ pub const MAX_CORRECTION: f64 = 0.005;
 
 /// 水位误差到步进修正的增益（1/s），闭环时间常数约 2 秒。
 const LEVEL_GAIN: f64 = 0.5;
-/// 水位低通平滑系数；每个混音 tick（10 ms）更新一次。
+/// 水位低通平滑系数；每个混音 tick（约 10 ms）更新一次。
 const LEVEL_SMOOTHING: f64 = 0.02;
 /// 单个 tick 允许的步进变化，限制音高突变。
 const SLEW_PER_TICK: f64 = 100e-6;
-/// 时间戳间隔超过它视为断流/换台，不参与漂移估计。
+/// PC 侧到达间隔或手机时间戳间隔超过它，视为断流/换台，不参与漂移估计。
 const MAX_CONTINUOUS_GAP: Duration = Duration::from_millis(500);
 /// 丢包补静音的上限；更大的缺口交给重锚而不是灌静音。
 const MAX_GAP_FILL_MS: usize = 100;
@@ -282,11 +282,14 @@ impl ClockTracker {
             self.anchor(now, timing);
             return 0;
         };
+        let Some(last_seq) = self.last_seq else {
+            self.anchor(now, timing);
+            return 0;
+        };
         let Some(last_at) = self.last_at else {
             self.anchor(now, timing);
             return 0;
         };
-        let last_seq = self.last_seq.unwrap_or(timing.seq);
 
         let arrival_gap = now.saturating_duration_since(last_at);
         let ts_gap_ns = timing.capture_ts_ns.saturating_sub(last_ts);
@@ -303,8 +306,16 @@ impl ClockTracker {
         }
 
         let lost = (timing.seq - last_seq - 1) as usize;
-        let max_fill = self.frames_for_ms(MAX_GAP_FILL_MS);
-        let fill = lost.saturating_mul(frames).min(max_fill);
+        let lost_frames = lost.saturating_mul(frames);
+        // 缺口太大时不灌静音（会引入不可接受的延迟），直接重锚并接受一次
+        // 时间线跳变；只有普通丢包才补等长静音。
+        if lost_frames > self.frames_for_ms(MAX_GAP_FILL_MS) {
+            self.reset();
+            self.anchor(now, timing);
+            self.resets += 1;
+            return 0;
+        }
+        let fill = lost_frames;
         self.filled_frames += fill as u64;
 
         self.update_drift(now, timing.capture_ts_ns);
@@ -562,6 +573,61 @@ mod tests {
         assert_eq!(fill, 0);
         assert_eq!(clock.resets, 1);
         assert_eq!(clock.filled_frames, 0);
+    }
+
+    #[test]
+    fn oversized_seq_gap_reanchors_instead_of_filling() {
+        let start = Instant::now();
+        let mut clock = ClockTracker::new(RATE);
+
+        clock.observe(
+            PacketTiming {
+                seq: 1,
+                capture_ts_ns: 1_000_000_000,
+            },
+            start,
+            960,
+        );
+        // 丢了约 198 个包，远超补静音上限：重锚而不是灌静音。
+        let fill = clock.observe(
+            PacketTiming {
+                seq: 200,
+                capture_ts_ns: 1_500_000_000,
+            },
+            start + Duration::from_millis(500),
+            960,
+        );
+
+        assert_eq!(fill, 0);
+        assert_eq!(clock.resets, 1);
+        assert_eq!(clock.filled_frames, 0);
+    }
+
+    #[test]
+    fn arrival_gap_reanchors_even_with_continuous_timestamps() {
+        let start = Instant::now();
+        let mut clock = ClockTracker::new(RATE);
+
+        clock.observe(
+            PacketTiming {
+                seq: 1,
+                capture_ts_ns: 1_000_000_000,
+            },
+            start,
+            960,
+        );
+        // 手机时间戳连续，但 PC 侧 2 秒没收到任何包（系统休眠/网络中断）。
+        let fill = clock.observe(
+            PacketTiming {
+                seq: 2,
+                capture_ts_ns: 1_040_000_000,
+            },
+            start + Duration::from_secs(2),
+            960,
+        );
+
+        assert_eq!(fill, 0);
+        assert_eq!(clock.resets, 1);
     }
 
     #[test]

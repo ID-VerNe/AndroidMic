@@ -1286,6 +1286,8 @@ impl TcpStreamer {
     /// 混音路径：把一路音频处理到输出格式后写入它自己的 lane，并把 `seq` /
     /// `capture_ts_ns` 交给该路的时间线跟踪器。
     fn push_mixed_packet(&mut self, position: usize, packet: AudioPacketMessage) {
+        // 解码/降噪之前的到达时刻，避免处理耗时污染时钟跟踪。
+        let arrival = Instant::now();
         let params = self.stream_config.audio_params.clone();
         let channels = params.target_format.channel_count.to_number() as usize;
         let session = &mut self.sessions[position];
@@ -1299,7 +1301,7 @@ impl TcpStreamer {
             Ok(buffer) => {
                 let interleaved = interleave(&buffer, channels);
                 if let Some(lane) = self.mixer.lane_mut(id) {
-                    lane.push_timed(&interleaved, timing, Instant::now());
+                    lane.push_timed(&interleaved, timing, arrival);
                 }
             }
             Err(e) => warn!("session {id} mixer packet dropped: {e}"),
