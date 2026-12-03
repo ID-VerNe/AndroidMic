@@ -54,8 +54,8 @@ pub async fn probe_adb_targets(wired_only: bool) -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 pub use streamer_runner::{
-    CaptureLinkStatus, ClientInfo, ConnectOption, MixDevice, StreamerCommand, StreamerMsg,
-    TransportPath, sub,
+    CaptureLinkStatus, ClientInfo, ConnectOption, MixDevice, MixLevel, StreamerCommand,
+    StreamerMsg, TransportPath, sub,
 };
 
 use crate::{

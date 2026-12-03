@@ -29,6 +29,8 @@ pub struct SessionLane {
     /// 水位校正统计：丢弃/补齐的帧数。
     pub dropped_frames: u64,
     pub inserted_frames: u64,
+    /// 自上次读取以来的峰值（已应用 gain/mute）。
+    peak: f32,
 }
 
 impl SessionLane {
@@ -41,7 +43,13 @@ impl SessionLane {
             muted: false,
             dropped_frames: 0,
             inserted_frames: 0,
+            peak: 0.0,
         }
+    }
+
+    /// 读取并清零区间峰值；调用方按自己的上报节奏取，避免电平闪烁。
+    pub fn take_peak(&mut self) -> f32 {
+        std::mem::take(&mut self.peak)
     }
 
     pub fn set_gain(&mut self, gain: f32) {
@@ -86,7 +94,9 @@ impl SessionLane {
         let available = self.buffered_frames().min(frames);
         let gain = if self.muted { 0.0 } else { self.gain };
         for sample in out.iter_mut().take(available * self.channels) {
-            *sample = self.buffer.pop_front().unwrap_or(0.0) * gain;
+            let value = self.buffer.pop_front().unwrap_or(0.0) * gain;
+            *sample = value;
+            self.peak = self.peak.max(value.abs());
         }
         for sample in out.iter_mut().skip(available * self.channels) {
             *sample = 0.0;
@@ -182,6 +192,14 @@ impl Mixer {
 
     pub fn clear(&mut self) {
         self.lanes.clear();
+    }
+
+    /// 取各 lane 自上次读取以来的峰值并清零；按固定节奏调用即可得到区间最大值。
+    pub fn take_levels(&mut self) -> Vec<(u64, f32)> {
+        self.lanes
+            .iter_mut()
+            .map(|(id, lane)| (*id, lane.take_peak()))
+            .collect()
     }
 
     /// 混合一个默认 tick（10 ms）的音频。
@@ -357,6 +375,42 @@ mod tests {
     fn interleave_repeats_last_channel_when_input_is_mono() {
         // 与单路路径一致：手机单声道输出到立体声时复制到两个声道。
         assert_eq!(interleave(&[vec![1.0, 2.0]], 2), vec![1.0, 1.0, 2.0, 2.0]);
+    }
+
+    #[test]
+    fn levels_track_peaks_after_gain_and_reset_on_read() {
+        let mut mixer = mono_mixer();
+        mixer.ensure_lane(1).push(&vec![0.2; 480]);
+        mixer.ensure_lane(1).set_gain(1.5);
+        mixer.ensure_lane(2).push(&vec![0.4; 480]);
+        mixer.ensure_lane(2).set_muted(true);
+
+        mixer.mix();
+
+        let levels = mixer.take_levels();
+        let peak_of = |id: u64| {
+            levels
+                .iter()
+                .find(|(lane, _)| *lane == id)
+                .map(|(_, peak)| *peak)
+                .unwrap()
+        };
+        assert!((peak_of(1) - 0.3).abs() < 1e-6);
+        assert_eq!(peak_of(2), 0.0);
+
+        // 读取即清零：没有新音频时不重复上报旧峰值。
+        assert!(mixer.take_levels().iter().all(|(_, peak)| *peak == 0.0));
+    }
+
+    #[test]
+    fn levels_cover_all_channels() {
+        let mut mixer = Mixer::new(2, 48_000);
+        mixer.ensure_lane(1).push(&[0.1, -0.8, 0.2, -0.3]);
+
+        mixer.mix();
+
+        let levels = mixer.take_levels();
+        assert!((levels[0].1 - 0.8).abs() < 1e-6);
     }
 
     #[test]

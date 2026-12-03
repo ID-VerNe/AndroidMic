@@ -208,6 +208,14 @@ pub struct MixDevice {
     pub online: bool,
 }
 
+/// 一路混音的实时电平（gain/mute 之后），用于 UI 电平表。
+#[derive(Debug, Clone, PartialEq)]
+pub struct MixLevel {
+    pub client_id: String,
+    /// 0.0 起；可能大于 1.0（增益 >100%），UI 自行截断显示。
+    pub peak: f32,
+}
+
 #[derive(Debug, Clone)]
 pub enum StreamerMsg {
     UpdateAudioWave {
@@ -232,6 +240,8 @@ pub enum StreamerMsg {
     CaptureLink(CaptureLinkStatus),
     /// 当前在线且支持时间戳混音的手机列表；集合变化时才上报。
     MixDevices(Vec<MixDevice>),
+    /// 各路混音电平；约每 100 ms 上报一次，lane 清空时上报空列表。
+    MixLevels(Vec<MixLevel>),
 }
 
 impl StreamerMsg {

@@ -23,8 +23,8 @@ use crate::{
     },
     config::{ConnectionMode, ConnectionTargetConfig, TargetPeer, TcpKeepaliveConfig},
     streamer::{
-        CHECK_1, CHECK_2, CaptureLinkStatus, ClientInfo, MIX_MAX_LANES, MixDevice, StreamerMsg,
-        WriteError,
+        CHECK_1, CHECK_2, CaptureLinkStatus, ClientInfo, MIX_MAX_LANES, MixDevice, MixLevel,
+        StreamerMsg, WriteError,
         message::{
             CaptureControl, CaptureEnvelope, CaptureHello, CaptureHelloAck, CaptureReject,
             ClientHello, IdentityRequest, RejectReason, capture_envelope::Payload,
@@ -43,6 +43,8 @@ const CAPTURE_PROTOCOL_VERSION: u32 = 1;
 const CAPABILITIES_ON_DEMAND: u32 = 1;
 /// Capability bit1: 音频包携带 seq 与采集时间戳，可参与多路混音。
 const CAPABILITIES_TIMESTAMPED_AUDIO: u32 = 2;
+/// 电平上报间隔；UI 电平条按这个节奏刷新。
+const MIX_LEVEL_INTERVAL_MS: u64 = 100;
 /// How long the PC waits for a matching `CaptureHelloAck` before treating the
 /// peer as a legacy always-on phone.
 const ACK_TIMEOUT: Duration = Duration::from_millis(800);
@@ -273,6 +275,10 @@ pub struct TcpStreamer {
     /// 上一次上报给 UI 的可混音设备列表，用于去重；`None` 表示还没推送过
     /// （新 streamer 的首次空列表也要推送，否则 UI 会保留旧设备）。
     last_mix_devices: Option<Vec<MixDevice>>,
+    /// 下一次电平上报的时间点。
+    next_level_report: Instant,
+    /// 上一次上报的电平，用于去重（尤其避免重复推送空列表）。
+    last_levels: Vec<MixLevel>,
 }
 
 /// 一次后台 CHECK 握手的结果。`stream` 为 `None` 表示握手失败/超时。
@@ -399,6 +405,8 @@ pub async fn new(
         mix_gains,
         mix_mutes,
         last_mix_devices: None,
+        next_level_report: Instant::now(),
+        last_levels: Vec::new(),
     })
 }
 
@@ -643,6 +651,7 @@ impl TcpStreamer {
             if !self.mixer.is_empty() {
                 self.mixer.clear();
             }
+            self.report_mix_levels();
             self.refresh_mix_devices();
             return;
         }
@@ -707,7 +716,41 @@ impl TcpStreamer {
             // 混音刚启用：从当下开始计时，避免首帧按历史流逝时间一次灌入一大段。
             self.last_mix = Instant::now();
         }
+        // 最后一个 lane 消失（断连/关闭混音/重建 Mixer）：立刻清零 UI 电平。
+        // 这里不能依赖 `was_empty`：`close_session` 可能已经先移除了 lane。
+        if self.mixer.is_empty() && !self.last_levels.is_empty() {
+            trace!("mix levels: cleared");
+            self.last_levels.clear();
+            self.pending.push_back(StreamerMsg::MixLevels(Vec::new()));
+        }
         self.refresh_mix_devices();
+    }
+
+    /// 把各 lane 的区间峰值映射成 client_id 后推给 UI；无变化时不重复推送。
+    fn report_mix_levels(&mut self) {
+        let levels: Vec<MixLevel> = self
+            .mixer
+            .take_levels()
+            .into_iter()
+            .filter_map(|(id, peak)| {
+                let client_id = self
+                    .sessions
+                    .iter()
+                    .find(|session| session.id == id)?
+                    .hello
+                    .as_ref()
+                    .map(|hello| hello.client_id.clone())?;
+                if client_id.is_empty() {
+                    return None;
+                }
+                Some(MixLevel { client_id, peak })
+            })
+            .collect();
+        if levels != self.last_levels {
+            trace!("mix levels: {levels:?}");
+            self.last_levels = levels.clone();
+            self.pending.push_back(StreamerMsg::MixLevels(levels));
+        }
     }
 
     /// 是否由混音器决定输出。
@@ -1421,6 +1464,12 @@ impl TcpStreamer {
             self.pending.push_back(StreamerMsg::UpdateAudioWave {
                 data: AudioPacketMessage::to_wave_data(&mono, sample_rate as u32),
             });
+        }
+
+        // 电平按固定节奏上报，取区间峰值而不是瞬时值，UI 不会闪烁。
+        if now >= self.next_level_report {
+            self.next_level_report = now + Duration::from_millis(MIX_LEVEL_INTERVAL_MS);
+            self.report_mix_levels();
         }
     }
 }

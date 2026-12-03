@@ -375,6 +375,8 @@ pub struct AppState {
     pub target_devices: Vec<TargetChoice>,
     /// 当前在线且支持时间戳混音的手机，由 streamer 推送。
     pub mix_devices: Vec<crate::streamer::MixDevice>,
+    /// 各路混音的实时电平，约每 100 ms 由 streamer 推送。
+    pub mix_levels: Vec<crate::streamer::MixLevel>,
     /// 设置页手动输入 LAN 目标的缓冲。
     pub target_lan_input: String,
     /// Last explicitly chosen manual transport, restored when the user leaves
@@ -524,6 +526,7 @@ impl AppState {
         self.capture_cmd_sent = None;
         // 旧 streamer 的设备列表已经失效，新 streamer 可能不再上报空列表。
         self.mix_devices.clear();
+        self.mix_levels.clear();
         self.sync_tray();
     }
 
@@ -687,6 +690,7 @@ impl AppState {
         // as well, keep both paths identical.
         self.capture_cmd_sent = None;
         self.mix_devices.clear();
+        self.mix_levels.clear();
 
         self.sync_tray();
 
@@ -932,6 +936,7 @@ impl Application for AppState {
             live_client: None,
             target_devices: initial_target_choices(&config),
             mix_devices: Vec::new(),
+            mix_levels: Vec::new(),
             target_lan_input: String::new(),
             manual_mode: manual_mode_of(config.connection_mode),
             capture_link: CaptureLinkStatus::Inactive,
@@ -1076,6 +1081,7 @@ impl Application for AppState {
                     self.audio_stream = None;
                     self.audio_wave.clear();
                     self.mix_devices.clear();
+                    self.mix_levels.clear();
                     self.sync_tray();
                     return self.add_log(&e);
                 }
@@ -1193,6 +1199,9 @@ impl Application for AppState {
                 }
                 StreamerMsg::MixDevices(devices) => {
                     self.mix_devices = devices;
+                }
+                StreamerMsg::MixLevels(levels) => {
+                    self.mix_levels = levels;
                 }
             },
             AppMsg::OnDemand(update) => match update {
