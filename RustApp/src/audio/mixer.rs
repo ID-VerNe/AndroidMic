@@ -217,23 +217,22 @@ impl Mixer {
     }
 }
 
-/// 把未交错的声道数据转成交错样本；声道不足时补零。
+/// 把未交错的声道数据转成交错样本；手机声道少于输出声道时复制最后一路，
+/// 与单路路径的 `write_buffer` 行为保持一致。
 pub fn interleave(buffer: &[Vec<f32>], channels: usize) -> Vec<f32> {
     let channels = channels.max(1);
-    if channels == 1 {
-        return buffer.first().cloned().unwrap_or_default();
+    if buffer.is_empty() {
+        return Vec::new();
     }
-    let frames = buffer.first().map_or(0, Vec::len);
+    if channels == 1 {
+        return buffer[0].clone();
+    }
+    let frames = buffer[0].len();
+    let last_channel = buffer.len() - 1;
     let mut out = Vec::with_capacity(frames * channels);
     for frame in 0..frames {
         for channel in 0..channels {
-            out.push(
-                buffer
-                    .get(channel)
-                    .and_then(|samples| samples.get(frame))
-                    .copied()
-                    .unwrap_or(0.0),
-            );
+            out.push(buffer[channel.min(last_channel)][frame]);
         }
     }
     out
@@ -352,6 +351,12 @@ mod tests {
 
         assert_eq!(interleave(&[left, right], 2), vec![1.0, 3.0, 2.0, 4.0]);
         assert_eq!(interleave(&[vec![5.0]], 1), vec![5.0]);
+    }
+
+    #[test]
+    fn interleave_repeats_last_channel_when_input_is_mono() {
+        // 与单路路径一致：手机单声道输出到立体声时复制到两个声道。
+        assert_eq!(interleave(&[vec![1.0, 2.0]], 2), vec![1.0, 1.0, 2.0, 2.0]);
     }
 
     #[test]

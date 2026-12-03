@@ -608,8 +608,8 @@ impl TcpStreamer {
         }
     }
 
-    /// 同步混音 lane：选最早连接、已判定身份、已 link 且声明了时间戳能力的
-    /// 会话，最多 `MIX_MAX_LANES` 路。
+    /// 同步混音 lane：在已判定身份、已 link 且声明了时间戳能力的会话里，
+    /// 按目标优先级（与单活跃选主一致）取最多 `MIX_MAX_LANES` 路。
     fn refresh_mix_lanes(&mut self) {
         if !self.mix_mode {
             if !self.mixer.is_empty() {
@@ -618,22 +618,31 @@ impl TcpStreamer {
             return;
         }
 
-        let mut candidates: Vec<(u64, u64)> = self
+        let candidates: Vec<ActiveCandidate> = self
             .sessions
             .iter()
             .filter(|session| !matches!(session.identity, IdentityGate::Pending { .. }))
             .filter(|session| session.capture.state == CaptureLinkStatus::Linked)
             .filter(|session| session.capabilities & CAPABILITIES_TIMESTAMPED_AUDIO != 0)
-            .map(|session| (session.connected_at, session.id))
+            .map(|session| {
+                let lan_ip = (!session.peer.ip().is_loopback()).then_some(session.peer.ip());
+                let matched = self.target.match_peer(TargetPeer {
+                    client_id: session.hello.as_ref().map(|hello| hello.client_id.as_str()),
+                    serial: session.serial.as_deref(),
+                    lan_ip,
+                });
+                ActiveCandidate {
+                    id: session.id,
+                    connected_at: session.connected_at,
+                    resolved: true,
+                    target_rank: matched.rank,
+                }
+            })
             .collect();
-        candidates.sort_unstable();
 
-        let ids: Vec<u64> = candidates
-            .into_iter()
-            .take(MIX_MAX_LANES)
-            .map(|(_, id)| id)
-            .collect();
+        let ids = select_mix_lane_ids(&self.target, &candidates);
 
+        let was_empty = self.mixer.is_empty();
         let existing: Vec<u64> = self.mixer.lane_ids().collect();
         for id in existing {
             if !ids.contains(&id) {
@@ -646,6 +655,10 @@ impl TcpStreamer {
                 info!("session {id} -> mixer lane added");
             }
             self.mixer.ensure_lane(id);
+        }
+        if was_empty && !self.mixer.is_empty() {
+            // 混音刚启用：从当下开始计时，避免首帧按历史流逝时间一次灌入一大段。
+            self.last_mix = Instant::now();
         }
     }
 
@@ -1060,8 +1073,14 @@ impl TcpStreamer {
         ) {
             return Ok(());
         }
-        let in_mix = self.mix_mode && self.mixer.has_lane(id);
-        if self.active != Some(id) && !in_mix {
+        let mixing = self.mix_mode && !self.mixer.is_empty();
+        let in_mix = mixing && self.mixer.has_lane(id);
+        if mixing {
+            // 混音模式下只有挂到 lane 的会话出声，其余一律丢弃，避免与主输出双写。
+            if !in_mix {
+                return Ok(());
+            }
+        } else if self.active != Some(id) {
             return Ok(());
         }
 
@@ -1219,9 +1238,9 @@ impl TcpStreamer {
             .to_number() as usize;
 
         // 按实际流逝时间生成帧数：定时器抖动时一次多写几帧，避免输出速率
-        // 低于实时导致 lane 持续丢帧。上限 200 ms，防止长时间卡顿后暴冲。
+        // 低于实时导致 lane 持续丢帧。上限 50 ms，与 playout 的 max excess 对齐。
         let frames = ((elapsed.as_secs_f64() * sample_rate as f64).round() as usize)
-            .clamp(1, (sample_rate / 5).max(1));
+            .clamp(1, (sample_rate * 50 / 1000).max(1));
 
         let mixed = self.mixer.mix_frames(frames).to_vec();
         let written = self.stream_config.write_mixed(&mixed);
@@ -1236,17 +1255,14 @@ impl TcpStreamer {
             let ids: Vec<u64> = self.mixer.lane_ids().collect();
             let lanes: Vec<String> = ids
                 .into_iter()
-                .map(|id| {
-                    let lane = self
-                        .mixer
-                        .lane_mut(id)
-                        .expect("lane id came from the mixer");
-                    format!(
+                .filter_map(|id| {
+                    let lane = self.mixer.lane_mut(id)?;
+                    Some(format!(
                         "{id}: buf={} drop={} ins={}",
                         lane.buffered_frames(),
                         lane.dropped_frames,
                         lane.inserted_frames
-                    )
+                    ))
                 })
                 .collect();
             info!(
@@ -1258,8 +1274,22 @@ impl TcpStreamer {
         }
 
         if self.stream_config.is_window_visible && written > 0 && !mixed.is_empty() {
+            let channels = self
+                .stream_config
+                .audio_params
+                .target_format
+                .channel_count
+                .to_number() as usize;
+            let mono: Vec<f32> = if channels <= 1 {
+                mixed.clone()
+            } else {
+                mixed
+                    .chunks(channels)
+                    .map(|frame| frame.iter().sum::<f32>() / channels as f32)
+                    .collect()
+            };
             self.pending.push_back(StreamerMsg::UpdateAudioWave {
-                data: AudioPacketMessage::to_wave_data(&mixed, sample_rate as u32),
+                data: AudioPacketMessage::to_wave_data(&mono, sample_rate as u32),
             });
         }
     }
@@ -1316,6 +1346,54 @@ fn pick_active(target: &ConnectionTargetConfig, candidates: &[ActiveCandidate]) 
             .map(|candidate| candidate.id);
     }
     None
+}
+
+/// 混音 lane 选择（纯函数）：与单活跃选主一致的目标优先级，最多 `MIX_MAX_LANES` 路。
+/// 目标都不在线且 `fallback_any = false` 时返回空，避免把陌生手机混进来。
+fn select_mix_lane_ids(
+    target: &ConnectionTargetConfig,
+    candidates: &[ActiveCandidate],
+) -> Vec<u64> {
+    let ordered_by_arrival = || {
+        let mut ordered = candidates.to_vec();
+        ordered.sort_unstable_by_key(|candidate| candidate.connected_at);
+        ordered
+    };
+
+    if target.is_empty() {
+        return ordered_by_arrival()
+            .into_iter()
+            .take(MIX_MAX_LANES)
+            .map(|candidate| candidate.id)
+            .collect();
+    }
+
+    let mut matched: Vec<(usize, u64, u64)> = candidates
+        .iter()
+        .filter_map(|candidate| {
+            candidate
+                .target_rank
+                .map(|rank| (rank, candidate.connected_at, candidate.id))
+        })
+        .collect();
+    if !matched.is_empty() {
+        matched.sort_unstable();
+        return matched
+            .into_iter()
+            .take(MIX_MAX_LANES)
+            .map(|(_, _, id)| id)
+            .collect();
+    }
+
+    if target.fallback_any {
+        ordered_by_arrival()
+            .into_iter()
+            .take(MIX_MAX_LANES)
+            .map(|candidate| candidate.id)
+            .collect()
+    } else {
+        Vec::new()
+    }
 }
 
 /// 同一 `client_id` 的两条会话要关掉哪一条：优先保留 USB，其次先连接的。
@@ -1505,6 +1583,54 @@ mod tests {
         } else {
             ConnectionTargetConfig::default()
         }
+    }
+
+    #[test]
+    fn mix_lanes_use_arrival_order_without_targets() {
+        let candidates = vec![
+            candidate(3, 30, true, None),
+            candidate(1, 10, true, None),
+            candidate(2, 20, true, None),
+        ];
+
+        assert_eq!(
+            select_mix_lane_ids(&ConnectionTargetConfig::default(), &candidates),
+            vec![1, 2]
+        );
+    }
+
+    #[test]
+    fn mix_lanes_prefer_targets_even_if_later() {
+        let candidates = vec![
+            candidate(1, 10, true, None),
+            candidate(2, 20, true, None),
+            candidate(9, 90, true, Some(0)),
+        ];
+        let config = ConnectionTargetConfig {
+            preferred: vec!["adb:9e779dea".into()],
+            fallback_any: false,
+            ..Default::default()
+        };
+
+        assert_eq!(select_mix_lane_ids(&config, &candidates), vec![9]);
+    }
+
+    #[test]
+    fn mix_lanes_stay_silent_when_targets_offline() {
+        let candidates = vec![candidate(1, 10, true, None)];
+        let config = ConnectionTargetConfig {
+            preferred: vec!["adb:9e779dea".into()],
+            fallback_any: false,
+            ..Default::default()
+        };
+
+        assert!(select_mix_lane_ids(&config, &candidates).is_empty());
+        // fallback_any 打开后回到先到先得。
+        let fallback = ConnectionTargetConfig {
+            fallback_any: true,
+            ..config
+        };
+        assert_eq!(select_mix_lane_ids(&fallback, &candidates), vec![1]);
     }
 
     #[test]
