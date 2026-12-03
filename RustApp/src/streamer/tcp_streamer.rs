@@ -1,16 +1,18 @@
 use std::{
+    collections::{BTreeMap, VecDeque},
     io,
     net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use futures::{SinkExt, StreamExt};
+use futures::{SinkExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use prost::Message;
 use socket2::{SockRef, TcpKeepalive};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpSocket, TcpStream},
+    sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
 };
 use tokio_util::codec::{Framed, LengthDelimitedCodec};
 
@@ -28,12 +30,13 @@ use crate::{
 
 use super::{AudioPacketMessage, AudioStream, ConnectError, StreamerTrait, TransportPath};
 
+/// 握手（CHECK_1 / CHECK_2）的上限。端口扫描或半开连接不能卡住整个会话循环。
 const MAX_WAIT_TIME: Duration = Duration::from_millis(1500);
 
 /// On-demand capture protocol version spoken by this PC build.
 const CAPTURE_PROTOCOL_VERSION: u32 = 1;
 /// Capability bit0: on-demand capture.
-const CAPTURE_CAPABILITIES_ON_DEMAND: u32 = 1;
+const CAPABILITIES_ON_DEMAND: u32 = 1;
 /// How long the PC waits for a matching `CaptureHelloAck` before treating the
 /// peer as a legacy always-on phone.
 const ACK_TIMEOUT: Duration = Duration::from_millis(800);
@@ -46,71 +49,142 @@ const ACK_TIMEOUT: Duration = Duration::from_millis(800);
 /// 这种帧。
 const IDENTITY_MAGIC: &[u8; 4] = b"AMID";
 /// 等待手机 `ClientHello` 的上限。超时后按物理来源（tunnel serial / LAN IP）
-/// 匹配；旧手机没有身份帧，也必须在一个可预期的时间内放行或拒绝。
+/// 判定；旧手机没有身份帧，也必须在一个可预期的时间内参与活跃选择。
 const IDENTITY_TIMEOUT: Duration = Duration::from_millis(800);
-const DISCONNECT_LOOP_DETECTER_MAX: u32 = 1000;
 
-/// delay before the first rebind after a dropped connection
-const REBIND_INITIAL_DELAY: Duration = Duration::from_millis(500);
-/// maximum delay between two rebind attempts
-const REBIND_MAX_DELAY: Duration = Duration::from_secs(5);
-/// backoff multiplier applied after each failed rebind attempt
-const REBIND_BACKOFF_FACTOR: u32 = 2;
-/// number of retries after the first failed bind before surfacing the bind error
-const REBIND_MAX_RETRIES: u32 = 6;
+/// 同一时刻保留的最大 TCP 会话数（含 standby）。
+pub(crate) const MAX_SESSIONS: usize = 4;
+/// 允许同时在后台做 CHECK 握手的连接数。握手放在独立任务里，慢连接/端口
+/// 扫描不能阻塞已有会话的帧读取。
+const MAX_HANDSHAKES: usize = 8;
 
-pub struct TcpStreamer {
-    ip: IpAddr,
-    pub port: u16,
-    pub state: TcpStreamerState,
-    /// Peer of the current (or last) accepted connection. `None` while
-    /// listening, so a status read cannot report a stale remote address.
-    peer: Option<SocketAddr>,
-    stream_config: AudioStream,
-    process_cache: ProcessCache,
-    keepalive: TcpKeepaliveConfig,
+/// `adb serial -> 本机 loopback 端口` 的稳定分配表。
+///
+/// 多台有线设备各占一个 lane 端口，`adb -s <serial> reverse tcp:<port> tcp:<port>`
+/// 之后，PC 侧按 accept 的监听端口就能把 loopback 连接归属到具体设备。
+/// 纯逻辑（不碰 adb、不碰 socket），便于单测。
+#[derive(Debug, Clone)]
+pub struct ReversePortMap {
+    base: u16,
+    lanes: u16,
+    assignments: BTreeMap<String, u16>,
+}
+
+impl ReversePortMap {
+    pub fn new(base: u16, lanes: u16) -> Self {
+        Self {
+            base,
+            lanes: lanes.max(1),
+            assignments: BTreeMap::new(),
+        }
+    }
+
+    /// 绑定失败降级后，用实际绑上的端口范围校正映射表。
+    pub fn configure(&mut self, base: u16, lanes: u16) {
+        self.base = base;
+        self.lanes = lanes.max(1);
+    }
+
+    pub fn base(&self) -> u16 {
+        self.base
+    }
+
+    pub fn lane_ports(&self) -> Vec<u16> {
+        (0..self.lanes)
+            .filter_map(|offset| self.base.checked_add(offset))
+            .collect()
+    }
+
+    pub fn port_for(&self, serial: &str) -> Option<u16> {
+        self.assignments.get(serial).copied()
+    }
+
+    pub fn serial_for_port(&self, port: u16) -> Option<String> {
+        self.assignments
+            .iter()
+            .find(|(_, assigned)| **assigned == port)
+            .map(|(serial, _)| serial.clone())
+    }
+
+    pub fn assignments(&self) -> Vec<(String, u16)> {
+        self.assignments
+            .iter()
+            .map(|(serial, port)| (serial.clone(), *port))
+            .collect()
+    }
+
+    /// 把 `desired` 里的 serial 稳定映射到 lane 端口。
+    ///
+    /// 仍然存在的设备保留旧端口；离线的回收；新设备取空闲端口。端口不够时
+    /// 多出的设备拿不到端口（不建 tunnel，回落到 LAN）。
+    pub fn assign(&mut self, desired: &[String]) -> Vec<(String, u16)> {
+        self.assignments
+            .retain(|serial, _| desired.iter().any(|wanted| wanted == serial));
+
+        let mut assigned = Vec::new();
+        for serial in desired {
+            let port = match self.assignments.get(serial) {
+                Some(port) => *port,
+                None => {
+                    let Some(port) = self.take_free_port() else {
+                        continue;
+                    };
+                    self.assignments.insert(serial.clone(), port);
+                    port
+                }
+            };
+            assigned.push((serial.clone(), port));
+        }
+        assigned
+    }
+
+    fn take_free_port(&self) -> Option<u16> {
+        self.lane_ports()
+            .into_iter()
+            .find(|port| !self.assignments.values().any(|assigned| assigned == port))
+    }
+}
+
+struct ListenerLane {
+    port: u16,
+    listener: TcpListener,
+}
+
+/// 一条已接受、仍在线的 TCP 会话。standby 会话保持 TCP 与身份状态，只不
+/// 参与音频输出。
+struct Session {
+    id: u64,
+    framed: Framed<TcpStream, LengthDelimitedCodec>,
+    peer: SocketAddr,
+    /// loopback 连接从哪个 listener 端口进来，用于映射回 adb serial。
+    listen_port: u16,
+    /// accept 时按监听端口解析出的 adb serial；LAN 连接为 `None`。
+    serial: Option<String>,
+    hello: Option<ClientHello>,
     capture: CaptureChannel,
-    /// 目标手机锁定配置；`preferred` 为空表示不启用身份闸门。
-    target: ConnectionTargetConfig,
-    /// 当前 loopback 连接对应的 adb serial。只有唯一 tunnel 时才由
-    /// Auto/Adb streamer 写入；多设备共享同一端口时保持 `None`，此时只能
-    /// 依赖 `ClientHello.client_id` 或 LAN IP 匹配。
-    tunnel_serial: Arc<Mutex<Option<String>>>,
-    /// 当前连接的身份判定状态。
     identity: IdentityGate,
-    /// 当前连接收到的 ClientHello；判定完成后仍保留，用于 UI 展示。
-    client_hello: Option<ClientHello>,
-    /// 已向 App 上报过 Connected 的当前连接。
-    announced: bool,
+    /// 单调递增的连接序号，用于“先到先得”。
+    connected_at: u64,
 }
 
 /// 当前连接的身份判定状态。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 enum IdentityGate {
-    /// 未配置目标：不做等待，立即按旧行为放行。
-    NotRequired,
     /// 已请求身份，等待 `ClientHello` 或超时。
     Pending { deadline: Instant },
-    /// 已做出接受决定。
+    /// 已做出判定（身份帧到达、物理身份直接命中或超时）。
     Resolved,
 }
 
-/// On-demand capture negotiation/control state carried on the TCP (or ADB-over
-/// TCP) connection. UDP/USB transports never own one: the control channel
-/// exists only here.
+/// On-demand capture negotiation/control state carried on one TCP session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CaptureChannel {
     enabled: bool,
     state: CaptureLinkStatus,
     nonce: u32,
     ack_deadline: Option<Instant>,
-    /// Latest debounced demand from the PC watcher.
-    demand: bool,
-    /// Demand changed while linked and still needs to be flushed to the peer.
-    demand_dirty: bool,
-    /// The local probe source is unavailable: fail open by forcing capture on.
-    /// While degraded, a `false` demand can never pull the phone back to muted.
-    degraded: bool,
+    /// 最近一次真正写出去的控制值；`None` 表示还没发过。
+    last_sent: Option<bool>,
 }
 
 impl CaptureChannel {
@@ -120,50 +194,12 @@ impl CaptureChannel {
             state: CaptureLinkStatus::Inactive,
             nonce: 0,
             ack_deadline: None,
-            demand: false,
-            demand_dirty: false,
-            degraded: false,
+            last_sent: None,
         }
-    }
-
-    /// Record a debounced demand change. Only a linked channel marks the demand
-    /// dirty so it can be flushed; before the ack arrives or on a legacy peer
-    /// the demand is cached but never sent (fail-open). While degraded the
-    /// forced-on state wins: a `false` demand cannot mute the phone.
-    fn set_demand(&mut self, enabled: bool) {
-        if self.degraded && !enabled {
-            return;
-        }
-        let changed = self.demand != enabled;
-        self.demand = enabled;
-
-        if changed && self.state == CaptureLinkStatus::Linked {
-            self.demand_dirty = true;
-        }
-    }
-
-    /// Mark the local probe source degraded (or recover from it). Degradation
-    /// forces capture on end-to-end: the Hello advertises `capture_enabled=true`
-    /// and, once linked, a `Control(true)` is flushed.
-    fn set_degraded(&mut self, degraded: bool) {
-        self.degraded = degraded;
-        if degraded {
-            let changed = !self.demand;
-            self.demand = true;
-            if changed && self.state == CaptureLinkStatus::Linked {
-                self.demand_dirty = true;
-            }
-        }
-    }
-
-    /// Demand advertised on the Hello and flushed on Control: degraded fails
-    /// open to always-on.
-    fn effective_demand(&self) -> bool {
-        self.degraded || self.demand
     }
 
     /// Ack did not arrive within the timeout: treat the peer as legacy and stay
-    /// always-on. The cached demand is kept, but no control frame is sent.
+    /// always-on.
     fn ack_timed_out(&mut self) {
         self.state = CaptureLinkStatus::Legacy;
         self.ack_deadline = None;
@@ -173,10 +209,8 @@ impl CaptureChannel {
     /// elapsed. The deadline is measured from the Hello, not from the last
     /// received frame: continuous audio packets must not push it back.
     fn ack_deadline_elapsed(&self, now: Instant) -> bool {
-        match self.ack_deadline {
-            Some(deadline) => now >= deadline,
-            None => false,
-        }
+        self.state == CaptureLinkStatus::Negotiating
+            && self.ack_deadline.is_some_and(|deadline| now >= deadline)
     }
 }
 
@@ -186,17 +220,42 @@ fn ack_matches(ack: &CaptureHelloAck, nonce: u32) -> bool {
     ack.protocol_version == CAPTURE_PROTOCOL_VERSION && ack.nonce == nonce
 }
 
-#[allow(clippy::large_enum_variant)]
-pub enum TcpStreamerState {
-    Listening {
-        listener: TcpListener,
-    },
-    Streaming {
-        framed: Framed<TcpStream, LengthDelimitedCodec>,
-        disconnect_loop_detecter: u32,
-    },
+pub struct TcpStreamer {
+    ip: IpAddr,
+    /// 主监听端口；其余 lane 是它之后的连续端口。
+    pub port: u16,
+    lanes: Vec<ListenerLane>,
+    sessions: Vec<Session>,
+    /// 当前唯一参与音频输出的会话。
+    active: Option<u64>,
+    next_session_id: u64,
+    next_connected_at: u64,
+    stream_config: AudioStream,
+    process_cache: ProcessCache,
+    keepalive: TcpKeepaliveConfig,
+    /// 全局 on-demand 开关与最新需求；每个会话按自己的活跃状态下发。
+    capture_enabled: bool,
+    demand: bool,
+    degraded: bool,
+    target: ConnectionTargetConfig,
+    /// `serial -> loopback lane 端口` 的共享映射，watcher 写入，本模块读取。
+    ports: Arc<Mutex<ReversePortMap>>,
+    /// 待上报给 UI 的消息队列（一次 `next()` 只交出一条）。
+    pending: VecDeque<StreamerMsg>,
+    /// 后台握手的完成通知；握手成功才带着 stream 回来。
+    handshake_tx: UnboundedSender<HandshakeDone>,
+    handshake_rx: UnboundedReceiver<HandshakeDone>,
+    handshakes_in_flight: usize,
 }
 
+/// 一次后台 CHECK 握手的结果。`stream` 为 `None` 表示握手失败/超时。
+struct HandshakeDone {
+    lane_index: usize,
+    addr: SocketAddr,
+    stream: Option<TcpStream>,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn new(
     ip: IpAddr,
     port: u16,
@@ -204,13 +263,55 @@ pub async fn new(
     keepalive: TcpKeepaliveConfig,
     on_demand_enabled: bool,
     target: ConnectionTargetConfig,
-    tunnel_serial: Arc<Mutex<Option<String>>>,
+    lanes: u16,
+    ports: Arc<Mutex<ReversePortMap>>,
 ) -> Result<TcpStreamer, ConnectError> {
-    let listener = bind_reusable(ip, port).await?;
+    let mut listeners: Vec<ListenerLane> = Vec::new();
+    for offset in 0..lanes.max(1) {
+        // 第一条 lane 用配置端口（允许 0，由系统分配）；之后的 lane 必须紧贴
+        // 实际绑上的端口，`ReversePortMap` 才能按 base+offset 精确归属设备。
+        let lane_port = match listeners.first() {
+            Some(first) => match first.port.checked_add(offset) {
+                Some(lane_port) => lane_port,
+                None => {
+                    warn!("lane offset {offset} overflows the port range; stopping here");
+                    break;
+                }
+            },
+            None => port,
+        };
+        match bind_reusable(ip, lane_port).await {
+            Ok(listener) => {
+                info!("TCP server listening on {ip}:{lane_port} (lane {offset})");
+                listeners.push(ListenerLane {
+                    port: lane_port,
+                    listener,
+                });
+            }
+            Err(e) if offset == 0 => return Err(e),
+            Err(e) => {
+                // 主端口必须成功；其余 lane 被占用时到此为止，保持端口连续，
+                // 否则 ReversePortMap 会把设备指到没有 listener 的端口。
+                warn!(
+                    "can't bind lane {ip}:{lane_port}: {e}; continuing with {} lane(s)",
+                    listeners.len()
+                );
+                break;
+            }
+        }
+    }
 
-    let addr = TcpListener::local_addr(&listener).map_err(ConnectError::NoLocalAddress)?;
+    if listeners.is_empty() {
+        return Err(ConnectError::CantBindPort(
+            port,
+            io::Error::new(io::ErrorKind::AddrNotAvailable, "no lane could be bound"),
+        ));
+    }
 
-    info!("TCP server listening on {addr}");
+    let base = listeners[0].port;
+    if let Ok(mut map) = ports.lock() {
+        map.configure(base, listeners.len() as u16);
+    }
 
     info!(
         "tcp keepalive configured: time={}s interval={}s retries={}",
@@ -219,29 +320,40 @@ pub async fn new(
         keepalive.retry_count()
     );
 
-    let streamer = TcpStreamer {
+    let (handshake_tx, handshake_rx) = unbounded_channel();
+
+    Ok(TcpStreamer {
         ip,
-        port: addr.port(),
+        port: base,
+        lanes: listeners,
+        sessions: Vec::new(),
+        active: None,
+        next_session_id: 1,
+        next_connected_at: 1,
         stream_config,
-        state: TcpStreamerState::Listening { listener },
-        peer: None,
         process_cache: ProcessCache::new(),
         keepalive,
-        capture: CaptureChannel::new(on_demand_enabled),
+        capture_enabled: on_demand_enabled,
+        demand: false,
+        degraded: false,
         target,
-        tunnel_serial,
-        identity: IdentityGate::NotRequired,
-        client_hello: None,
-        announced: false,
-    };
-
-    Ok(streamer)
+        ports,
+        pending: VecDeque::new(),
+        handshake_tx,
+        handshake_rx,
+        handshakes_in_flight: 0,
+    })
 }
 
 impl TcpStreamer {
-    /// Peer address of the live connection, when one is accepted.
+    /// 当前活跃会话的对端地址。
     pub fn peer_addr(&self) -> Option<SocketAddr> {
-        self.peer
+        self.active_session().map(|session| session.peer)
+    }
+
+    /// 是否有活跃会话在输出音频。
+    pub fn is_streaming(&self) -> bool {
+        self.active.is_some()
     }
 
     /// Whether the live connection arrived over the LAN. A loopback peer can
@@ -249,230 +361,832 @@ impl TcpStreamer {
     /// dialled the Wi-Fi address and holds a socket this machine cannot move to
     /// the cable.
     pub fn streaming_over_lan(&self) -> bool {
-        matches!(self.state, TcpStreamerState::Streaming { .. })
-            && self.peer.is_some_and(|peer| !peer.ip().is_loopback())
+        self.active_session()
+            .is_some_and(|session| !session.peer.ip().is_loopback())
     }
 
-    /// Close the live connection and go back to listening.
-    ///
-    /// Nothing is sent to the phone: it sees the same FIN it gets when the
-    /// cable is pulled, and its own reconnect walk re-dials the candidates in
-    /// order. In `Auto` that walk starts at loopback, so a peer that dropped a
-    /// LAN socket reconnects through the tunnel when one is up.
+    fn active_session(&self) -> Option<&Session> {
+        let id = self.active?;
+        self.sessions.iter().find(|session| session.id == id)
+    }
+
+    /// Close the active session when it rides the LAN, so the phone re-dials
+    /// the tunnel. Standby sessions are left untouched.
     pub(crate) async fn drop_connection(&mut self) -> Result<Option<StreamerMsg>, ConnectError> {
-        if !matches!(self.state, TcpStreamerState::Streaming { .. }) {
+        let Some(id) = self.active else {
+            return Ok(None);
+        };
+        let Some(session) = self.sessions.iter().find(|session| session.id == id) else {
+            return Ok(None);
+        };
+        if session.peer.ip().is_loopback() {
             return Ok(None);
         }
 
-        self.relisten().await
+        info!("wired path is available; closing the active LAN session {id}");
+        self.close_session(id);
+        self.tick().await?;
+        Ok(self.pending.pop_front())
     }
 
-    /// Message describing the live connection, with the transport derived from
-    /// the actual peer: a loopback accept can only have arrived through the
+    /// Message describing one session, with the transport derived from the
+    /// actual peer: a loopback accept can only have arrived through the
     /// `adb reverse` tunnel.
-    fn connected_msg(&self, mode: ConnectionMode) -> StreamerMsg {
-        StreamerMsg::Connected {
-            ip: Some(self.ip),
-            port: Some(self.port),
-            mode,
-            path: self.peer.map(|peer| {
-                if peer.ip().is_loopback() {
-                    TransportPath::Wired
-                } else {
-                    TransportPath::Lan(peer.ip())
-                }
-            }),
-            client: self.client_info(),
-        }
-    }
-
-    /// 当前连接的身份信息。旧手机没有 `ClientHello` 时也合成一条，UI 至少能
-    /// 显示 IP / USB；`is_target` 用物理来源的匹配结果填充。
-    fn client_info(&self) -> Option<ClientInfo> {
-        let peer = self.peer?;
-        let serial = if peer.ip().is_loopback() {
-            self.tunnel_serial
-                .lock()
-                .ok()
-                .and_then(|serial| serial.clone())
-        } else {
-            None
-        };
+    fn connected_msg(&self, id: u64) -> Option<StreamerMsg> {
+        let session = self.sessions.iter().find(|session| session.id == id)?;
+        let peer = session.peer;
         let lan_ip = (!peer.ip().is_loopback()).then_some(peer.ip());
-        let hello = self.client_hello.clone();
+        let hello = session.hello.as_ref();
         let matched = self.target.match_peer(TargetPeer {
-            client_id: hello.as_ref().map(|hello| hello.client_id.as_str()),
-            serial: serial.as_deref(),
+            client_id: hello.map(|hello| hello.client_id.as_str()),
+            serial: session.serial.as_deref(),
             lan_ip,
         });
+        let serial = session.serial.as_deref();
 
-        Some(ClientInfo {
-            client_id: hello
-                .as_ref()
-                .map(|hello| hello.client_id.clone())
-                .unwrap_or_default(),
-            name: hello
-                .as_ref()
-                .map(|hello| hello.name.clone())
-                .filter(|name| !name.is_empty())
-                .unwrap_or_else(|| match (&serial, lan_ip) {
-                    (_, Some(ip)) => ip.to_string(),
-                    (Some(serial), None) => format!("USB {serial}"),
-                    (None, None) => "Unknown phone".to_string(),
-                }),
-            model: hello
-                .as_ref()
-                .map(|hello| hello.model.clone())
-                .unwrap_or_default(),
-            transport_hint: hello
-                .as_ref()
-                .map(|hello| hello.transport_hint.clone())
-                .unwrap_or_else(|| {
-                    if peer.ip().is_loopback() {
-                        "usb".to_string()
-                    } else {
-                        "lan".to_string()
-                    }
-                }),
-            is_target: matched.is_target && !self.target.is_empty(),
-            fallback: !matched.is_target && self.target.fallback_any,
-            matched_by: matched.matched_by,
+        Some(StreamerMsg::Connected {
+            ip: Some(self.ip),
+            port: Some(self.port),
+            mode: ConnectionMode::Tcp,
+            path: Some(if peer.ip().is_loopback() {
+                TransportPath::Wired
+            } else {
+                TransportPath::Lan(peer.ip())
+            }),
+            client: Some(ClientInfo {
+                client_id: hello
+                    .map(|hello| hello.client_id.clone())
+                    .unwrap_or_default(),
+                name: hello
+                    .map(|hello| hello.name.clone())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| match (serial, lan_ip) {
+                        (_, Some(ip)) => ip.to_string(),
+                        (Some(serial), None) => format!("USB {serial}"),
+                        (None, None) => "Unknown phone".to_string(),
+                    }),
+                model: hello
+                    .map(|hello| hello.model.clone())
+                    .unwrap_or_default(),
+                transport_hint: hello
+                    .map(|hello| hello.transport_hint.clone())
+                    .unwrap_or_else(|| {
+                        if peer.ip().is_loopback() {
+                            "usb".to_string()
+                        } else {
+                            "lan".to_string()
+                        }
+                    }),
+                is_target: matched.is_target && !self.target.is_empty(),
+                fallback: !matched.is_target && self.target.fallback_any,
+                matched_by: matched.matched_by,
+            }),
         })
     }
 
-    /// 当前连接是否已通过身份闸门（或无需闸门）。
-    fn identity_ready(&self) -> bool {
-        !matches!(self.identity, IdentityGate::Pending { .. })
+    fn serial_for_port(&self, port: u16) -> Option<String> {
+        self.ports
+            .lock()
+            .ok()
+            .and_then(|map| map.serial_for_port(port))
     }
 
-    /// 按当前状态判定接受还是拒绝。返回 `None` 表示继续等待。
-    fn resolve_identity(&mut self) -> Option<IdentityDecision> {
-        let IdentityGate::Pending { deadline } = &self.identity else {
-            return Some(IdentityDecision::Accept);
+    fn close_session(&mut self, id: u64) {
+        if let Some(position) = self.sessions.iter().position(|session| session.id == id) {
+            self.sessions.remove(position);
+            info!(
+                "session {id} closed; {} session(s) remaining",
+                self.sessions.len()
+            );
+        }
+    }
+
+    /// 计算当前应活跃的会话。
+    fn pick_active(&self) -> Option<u64> {
+        let candidates: Vec<ActiveCandidate> = self
+            .sessions
+            .iter()
+            .map(|session| {
+                let lan_ip = (!session.peer.ip().is_loopback()).then_some(session.peer.ip());
+                let matched = self.target.match_peer(TargetPeer {
+                    client_id: session.hello.as_ref().map(|hello| hello.client_id.as_str()),
+                    serial: session.serial.as_deref(),
+                    lan_ip,
+                });
+                ActiveCandidate {
+                    id: session.id,
+                    connected_at: session.connected_at,
+                    resolved: !matches!(session.identity, IdentityGate::Pending { .. }),
+                    target_rank: matched.rank,
+                }
+            })
+            .collect();
+
+        pick_active(&self.target, &candidates)
+    }
+
+    /// 处理到期事件、重新选活跃、下发控制帧、上报状态变化。
+    async fn tick(&mut self) -> Result<(), ConnectError> {
+        let now = Instant::now();
+        let mut active_went_legacy = false;
+
+        for session in &mut self.sessions {
+            if let IdentityGate::Pending { deadline } = session.identity
+                && now >= deadline
+            {
+                session.identity = IdentityGate::Resolved;
+                info!(
+                    "session {} identity gate timed out; using its physical identity",
+                    session.id
+                );
+            }
+
+            if session.capture.ack_deadline_elapsed(now) {
+                info!(
+                    "no CaptureHelloAck within {ACK_TIMEOUT:?} on session {}; \
+                     legacy phone, fail-open always-on",
+                    session.id
+                );
+                session.capture.ack_timed_out();
+                if self.active == Some(session.id) {
+                    active_went_legacy = true;
+                }
+            }
+        }
+        if active_went_legacy {
+            self.pending
+                .push_back(StreamerMsg::CaptureLink(CaptureLinkStatus::Legacy));
+        }
+
+        self.refresh_active();
+
+        // 控制帧写失败会移除会话；如果刚移除的就是活跃会话，立刻重新选一次，
+        // 避免 standby 要等到下一帧才被提升。
+        if self.flush_controls().await? {
+            self.refresh_active();
+            self.flush_controls().await?;
+        }
+        Ok(())
+    }
+
+    /// 重新计算活跃会话并上报状态变化。
+    fn refresh_active(&mut self) {
+        let next_active = self.pick_active();
+        if next_active == self.active {
+            return;
+        }
+
+        if let Some(previous) = self.active {
+            info!("session {previous} -> standby");
+        }
+        self.active = next_active;
+
+        match next_active {
+            Some(id) => {
+                info!(
+                    "active -> session {id} ({} session(s) online)",
+                    self.sessions.len()
+                );
+                self.process_cache.clear();
+                if let Some(msg) = self.connected_msg(id) {
+                    self.pending.push_back(msg);
+                }
+                let link = self
+                    .sessions
+                    .iter()
+                    .find(|session| session.id == id)
+                    .map(|session| session.capture.state);
+                if let Some(state @ (CaptureLinkStatus::Linked | CaptureLinkStatus::Legacy)) = link {
+                    self.pending.push_back(StreamerMsg::CaptureLink(state));
+                }
+            }
+            None => {
+                info!("no session left; back to listening on {}", self.port);
+                self.process_cache.clear();
+                self.pending.push_back(StreamerMsg::Listening {
+                    ip: Some(self.ip),
+                    port: Some(self.port),
+                });
+            }
+        }
+    }
+
+    /// 为每个已 link 的会话下发目标采集状态：活跃会话跟随全局需求，standby
+    /// 一律关闭（PC 侧也会丢弃其音频）。返回是否因写失败移除了会话。
+    async fn flush_controls(&mut self) -> Result<bool, ConnectError> {
+        if !self.capture_enabled {
+            return Ok(false);
+        }
+
+        let active = self.active;
+        let capture_on = self.demand || self.degraded;
+        let mut failed = Vec::new();
+
+        for session in &mut self.sessions {
+            if session.capture.state != CaptureLinkStatus::Linked {
+                continue;
+            }
+            let want = active == Some(session.id) && capture_on;
+            if session.capture.last_sent == Some(want) {
+                continue;
+            }
+
+            let envelope = CaptureEnvelope {
+                payload: Some(Payload::Control(CaptureControl { enabled: want })),
+            };
+            let payload = prost::bytes::Bytes::from(envelope.encode_to_vec());
+            match session.framed.send(payload).await {
+                Ok(()) => {
+                    debug!(
+                        "CaptureControl enabled={want} -> session {} (active={})",
+                        session.id,
+                        active == Some(session.id)
+                    );
+                    session.capture.last_sent = Some(want);
+                }
+                Err(e) => {
+                    // Fail open: a control write failure keeps the session's
+                    // previous capture state instead of failing the streamer.
+                    warn!(
+                        "failed to send CaptureControl to session {}: {e}; dropping it",
+                        session.id
+                    );
+                    failed.push(session.id);
+                }
+            }
+        }
+
+        let closed_any = !failed.is_empty();
+        for id in failed {
+            self.close_session(id);
+        }
+        Ok(closed_any)
+    }
+
+    fn earliest_deadline(&self) -> Option<Instant> {
+        let mut earliest: Option<Instant> = None;
+        for session in &self.sessions {
+            let ack = (session.capture.state == CaptureLinkStatus::Negotiating)
+                .then_some(session.capture.ack_deadline)
+                .flatten();
+            let identity = match session.identity {
+                IdentityGate::Pending { deadline } => Some(deadline),
+                IdentityGate::Resolved => None,
+            };
+            for deadline in [ack, identity].into_iter().flatten() {
+                earliest = Some(earliest.map_or(deadline, |current| current.min(deadline)));
+            }
+        }
+        earliest
+    }
+
+    /// 同时等待：任意 listener 的 accept、任意会话的下一帧、最近的 deadline。
+    async fn wait_event(&mut self) -> Option<Event> {
+        let deadline = self.earliest_deadline();
+        let mut events: FuturesUnordered<BoxFuture<'_, Event>> = FuturesUnordered::new();
+
+        for (index, lane) in self.lanes.iter_mut().enumerate() {
+            let listener = &mut lane.listener;
+            events.push(Box::pin(async move {
+                Event::Accept(index, listener.accept().await)
+            }));
+        }
+        for session in self.sessions.iter_mut() {
+            let id = session.id;
+            let framed = &mut session.framed;
+            events.push(Box::pin(async move {
+                Event::Frame(
+                    id,
+                    framed
+                        .next()
+                        .await
+                        .map(|item| item.map(|buffer| buffer.freeze())),
+                )
+            }));
+        }
+        let handshake_rx = &mut self.handshake_rx;
+        events.push(Box::pin(async move {
+            Event::Handshake(handshake_rx.recv().await)
+        }));
+        if let Some(deadline) = deadline {
+            events.push(Box::pin(async move {
+                tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
+                Event::Deadline
+            }));
+        }
+
+        events.next().await
+    }
+
+    async fn handle_event(&mut self, event: Event) -> Result<(), ConnectError> {
+        match event {
+            Event::Accept(index, result) => {
+                let (stream, addr) = result.map_err(ConnectError::CantAccept)?;
+                self.begin_accept(index, stream, addr);
+            }
+            Event::Handshake(done) => {
+                self.handshakes_in_flight = self.handshakes_in_flight.saturating_sub(1);
+                if let Some(done) = done {
+                    self.finish_accept(done).await?;
+                }
+            }
+            Event::Frame(id, frame) => match frame {
+                Some(Ok(frame)) => self.on_frame(id, frame)?,
+                Some(Err(e)) => {
+                    warn!("session {id} stream error: {e}; closing it");
+                    self.close_session(id);
+                }
+                None => {
+                    info!("session {id} closed by peer");
+                    self.close_session(id);
+                }
+            },
+            // tick() 会重新检查所有 deadline。
+            Event::Deadline => {}
+        }
+        Ok(())
+    }
+
+    /// 接受连接后立刻把 CHECK 握手丢到独立任务里：慢连接、端口扫描不能阻塞
+    /// 已有会话的帧读取。
+    fn begin_accept(&mut self, lane_index: usize, mut stream: TcpStream, addr: SocketAddr) {
+        if self.lanes.get(lane_index).is_none() {
+            return;
+        }
+        if self.handshakes_in_flight >= MAX_HANDSHAKES {
+            warn!("dropping {addr}: {MAX_HANDSHAKES} handshakes already in flight");
+            return;
+        }
+
+        self.handshakes_in_flight += 1;
+        let tx = self.handshake_tx.clone();
+        tokio::spawn(async move {
+            let ok = handshake(&mut stream, addr).await;
+            // 失败也要回报一次，调用方才能把 in-flight 计数减回去。
+            let _ = tx.send(HandshakeDone {
+                lane_index,
+                addr,
+                stream: ok.then_some(stream),
+            });
+        });
+    }
+
+    async fn finish_accept(&mut self, done: HandshakeDone) -> Result<(), ConnectError> {
+        let HandshakeDone {
+            lane_index,
+            addr,
+            stream: Some(stream),
+        } = done
+        else {
+            return Ok(());
+        };
+        let Some(lane_port) = self.lanes.get(lane_index).map(|lane| lane.port) else {
+            return Ok(());
         };
 
-        let peer = self.peer?;
-        let hello = self.client_hello.as_ref();
-        let serial = if peer.ip().is_loopback() {
-            self.tunnel_serial
-                .lock()
-                .ok()
-                .and_then(|serial| serial.clone())
+        // Enable TCP keepalive so a peer that vanishes without sending FIN
+        // (e.g. Wi-Fi turned off) is detected instead of leaving the read
+        // blocked on a half-open socket.
+        let keepalive = TcpKeepalive::new()
+            .with_time(self.keepalive.time_duration())
+            .with_interval(self.keepalive.interval_duration())
+            .with_retries(self.keepalive.retry_count());
+        if let Err(e) = SockRef::from(&stream).set_tcp_keepalive(&keepalive) {
+            warn!(
+                "failed to enable TCP keepalive ({e}); continuing without it, \
+                 half-open detection relies on EOF/IO errors"
+            );
+        }
+
+        let mut framed = Framed::new(stream, LengthDelimitedCodec::new());
+
+        if self.sessions.len() >= MAX_SESSIONS {
+            // 目标手机必须能随时挤进来：容量满时先驱逐一条已判定为
+            // 非目标、非活跃的 standby，而不是直接 BUSY。
+            if let Some(evicted) = self.evictable_standby() {
+                warn!(
+                    "session capacity reached; evicting standby session {evicted} for {addr}"
+                );
+                self.close_session(evicted);
+            } else {
+                warn!(
+                    "rejecting {addr}: {} sessions already online (max {MAX_SESSIONS})",
+                    self.sessions.len()
+                );
+                let reject = CaptureReject {
+                    reason: RejectReason::Busy as i32,
+                };
+                let mut payload = Vec::with_capacity(IDENTITY_MAGIC.len() + reject.encoded_len());
+                payload.extend_from_slice(IDENTITY_MAGIC);
+                reject.encode(&mut payload).ok();
+                let _ = framed.send(prost::bytes::Bytes::from(payload)).await;
+                return Ok(());
+            }
+        }
+
+        let mut capture = CaptureChannel::new(self.capture_enabled);
+        if self.capture_enabled {
+            capture.nonce = new_nonce();
+            capture.state = CaptureLinkStatus::Negotiating;
+            capture.ack_deadline = Some(Instant::now() + ACK_TIMEOUT);
+
+            let hello = CaptureHello {
+                protocol_version: CAPTURE_PROTOCOL_VERSION,
+                capabilities: CAPABILITIES_ON_DEMAND,
+                nonce: capture.nonce,
+                capture_enabled: self.demand || self.degraded,
+            };
+            let envelope = CaptureEnvelope {
+                payload: Some(Payload::Hello(hello)),
+            };
+            let payload = prost::bytes::Bytes::from(envelope.encode_to_vec());
+            if let Err(e) = framed.send(payload).await {
+                // Fail open: a hello write failure must not kill the audio
+                // connection; the peer simply stays on always-on capture.
+                warn!("failed to send CaptureHello: {e}; staying always-on");
+                capture.state = CaptureLinkStatus::Legacy;
+                capture.ack_deadline = None;
+            } else {
+                info!(
+                    "CaptureHello sent (nonce={}), awaiting ack within {ACK_TIMEOUT:?}",
+                    capture.nonce
+                );
+            }
+        }
+
+        // 始终请求手机身份：旧手机把未知 oneof 忽略（也从不读这个方向），
+        // 新手机回复 ClientHello，用于去重与路径粘性。
+        let request = CaptureEnvelope {
+            payload: Some(Payload::IdentityRequest(IdentityRequest {})),
+        };
+        let identity_sent = framed
+            .send(prost::bytes::Bytes::from(request.encode_to_vec()))
+            .await
+            .is_ok();
+        if !identity_sent {
+            warn!("failed to send IdentityRequest to {addr}; target lock disabled");
+        }
+
+        let serial = if addr.ip().is_loopback() {
+            self.serial_for_port(lane_port)
         } else {
             None
         };
-        let lan_ip = (!peer.ip().is_loopback()).then_some(peer.ip());
-        identity_decision(
-            &self.target,
-            hello,
-            serial.as_deref(),
-            lan_ip,
-            Instant::now(),
-            *deadline,
-        )
-    }
-
-    /// 记住本连接的 `adb serial -> client_id` 绑定。
-    ///
-    /// 目标只配置了 `adb:<serial>` 时，手机拔线后从 LAN 连回来的
-    /// `client_id` 仍能命中同一个目标，而不是被当成其他手机拒绝。
-    fn remember_bound_identity(&mut self) {
-        let Some(peer) = self.peer else {
-            return;
-        };
-        if !peer.ip().is_loopback() {
-            return;
-        }
-        let Some(serial) = self
-            .tunnel_serial
-            .lock()
-            .ok()
-            .and_then(|serial| serial.clone())
-        else {
-            return;
-        };
-        let Some(hello) = self.client_hello.as_ref() else {
-            return;
-        };
-        self.target.bind_client_id(&serial, &hello.client_id);
-    }
-
-    /// 结束身份等待：接受则上报 Connected，拒绝则发 CaptureReject 并回到监听。
-    async fn finish_identity(
-        &mut self,
-        mode: ConnectionMode,
-    ) -> Result<Option<StreamerMsg>, ConnectError> {
-        match self.resolve_identity() {
-            Some(IdentityDecision::Accept) | Some(IdentityDecision::AcceptFallback) => {
-                self.remember_bound_identity();
-                self.identity = IdentityGate::Resolved;
-                if !self.announced {
-                    self.announced = true;
-                    return Ok(Some(self.connected_msg(mode)));
-                }
-                Ok(None)
+        let lan_ip = (!addr.ip().is_loopback()).then_some(addr.ip());
+        let physically_matched = self
+            .target
+            .match_peer(TargetPeer {
+                client_id: None,
+                serial: serial.as_deref(),
+                lan_ip,
+            })
+            .is_target;
+        let identity = if self.target.is_empty() || physically_matched || !identity_sent {
+            IdentityGate::Resolved
+        } else {
+            IdentityGate::Pending {
+                deadline: Instant::now() + IDENTITY_TIMEOUT,
             }
-            Some(IdentityDecision::Reject) => {
-                warn!(
-                    "rejecting non-target phone at {:?}: preferred={:?}",
-                    self.peer, self.target.preferred
-                );
-                if let TcpStreamerState::Streaming { framed, .. } = &mut self.state {
-                    // 魔数后面的 body 直接是 CaptureReject，不再套一层
-                    // CaptureEnvelope；手机端 parseIdentityReject 按这个约定解析。
-                    let reject = CaptureReject {
-                        reason: RejectReason::NotTarget as i32,
-                    };
-                    let mut payload =
-                        Vec::with_capacity(IDENTITY_MAGIC.len() + reject.encoded_len());
-                    payload.extend_from_slice(IDENTITY_MAGIC);
-                    reject.encode(&mut payload).ok();
-                    info!("sending CaptureReject payload={payload:02X?}");
-                    if let Err(e) = framed.send(prost::bytes::Bytes::from(payload)).await {
-                        warn!("failed to send CaptureReject: {e}");
+        };
+
+        let id = self.next_session_id;
+        self.next_session_id += 1;
+        let connected_at = self.next_connected_at;
+        self.next_connected_at += 1;
+
+        info!(
+            "session {id} accepted from {addr} on lane {lane_port} \
+             (serial={serial:?}, {} session(s) online)",
+            self.sessions.len() + 1
+        );
+
+        self.sessions.push(Session {
+            id,
+            framed,
+            peer: addr,
+            listen_port: lane_port,
+            serial,
+            hello: None,
+            capture,
+            identity,
+            connected_at,
+        });
+        Ok(())
+    }
+
+    /// 容量满时找出可以给新连接让位的会话：已判定、非活跃、非目标。
+    /// 目标设备不能因为 4 台非目标旧手机在线而一直收到 BUSY。
+    fn evictable_standby(&self) -> Option<u64> {
+        if self.target.is_empty() {
+            return None;
+        }
+        self.sessions
+            .iter()
+            .filter(|session| self.active != Some(session.id))
+            .filter(|session| !matches!(session.identity, IdentityGate::Pending { .. }))
+            .filter(|session| {
+                let lan_ip = (!session.peer.ip().is_loopback()).then_some(session.peer.ip());
+                !self
+                    .target
+                    .match_peer(TargetPeer {
+                        client_id: session
+                            .hello
+                            .as_ref()
+                            .map(|hello| hello.client_id.as_str()),
+                        serial: session.serial.as_deref(),
+                        lan_ip,
+                    })
+                    .is_target
+            })
+            .min_by_key(|session| session.connected_at)
+            .map(|session| session.id)
+    }
+
+    fn on_frame(&mut self, id: u64, frame: prost::bytes::Bytes) -> Result<(), ConnectError> {
+        let Some(position) = self.sessions.iter().position(|session| session.id == id) else {
+            return Ok(());
+        };
+
+        // 身份帧带魔数前缀，优先于其它解码；避免把音频帧误判成空 ClientHello。
+        if frame.len() >= IDENTITY_MAGIC.len() && &frame[..IDENTITY_MAGIC.len()] == IDENTITY_MAGIC {
+            match ClientHello::decode(&frame[IDENTITY_MAGIC.len()..]) {
+                Ok(hello) => self.apply_client_hello(id, hello),
+                Err(e) => warn!("malformed ClientHello from session {id} ignored: {e}"),
+            }
+            return Ok(());
+        }
+
+        // A frame that decodes as a CaptureHelloAck is consumed in every state.
+        // A mismatched or late ack must never reach the audio decoder.
+        if let Ok(ack) = CaptureHelloAck::decode(&frame[..]) {
+            let is_active = self.active == Some(id);
+            let session = &mut self.sessions[position];
+            match session.capture.state {
+                CaptureLinkStatus::Negotiating if ack_matches(&ack, session.capture.nonce) => {
+                    info!(
+                        "CaptureHelloAck matched on session {id} (nonce={}), on-demand linked",
+                        ack.nonce
+                    );
+                    session.capture.state = CaptureLinkStatus::Linked;
+                    session.capture.ack_deadline = None;
+                    // 下一次 flush 会把当前活跃/备用的目标值发下去。
+                    session.capture.last_sent = None;
+                    if is_active {
+                        self.pending
+                            .push_back(StreamerMsg::CaptureLink(CaptureLinkStatus::Linked));
                     }
                 }
-                self.relisten().await
+                CaptureLinkStatus::Negotiating => {
+                    warn!(
+                        "CaptureHelloAck nonce/version mismatch on session {id} \
+                         (got {}, expected {}); legacy, fail-open",
+                        ack.nonce, session.capture.nonce
+                    );
+                    session.capture.state = CaptureLinkStatus::Legacy;
+                    session.capture.ack_deadline = None;
+                    if is_active {
+                        self.pending
+                            .push_back(StreamerMsg::CaptureLink(CaptureLinkStatus::Legacy));
+                    }
+                }
+                other => {
+                    warn!(
+                        "late/stray CaptureHelloAck ignored on session {id} \
+                         (state={other:?}, ack nonce={})",
+                        ack.nonce
+                    );
+                }
             }
-            None => Ok(None),
+            return Ok(());
+        }
+
+        // 身份未判定前不处理音频；standby 的音频帧直接丢弃。
+        if matches!(self.sessions[position].identity, IdentityGate::Pending { .. }) {
+            return Ok(());
+        }
+        if self.active != Some(id) {
+            return Ok(());
+        }
+
+        match AudioPacketMessage::decode(&frame[..]) {
+            Ok(packet) => {
+                let buffer_size = packet.buffer.len();
+                let sample_rate = packet.sample_rate;
+
+                if let Ok(Some(buffer)) = self
+                    .stream_config
+                    .process_audio_packet(packet, &mut self.process_cache)
+                {
+                    debug!("received {} bytes", buffer_size);
+                    self.pending.push_back(StreamerMsg::UpdateAudioWave {
+                        data: AudioPacketMessage::to_wave_data(&buffer, sample_rate),
+                    });
+                }
+                Ok(())
+            }
+            Err(e) => Err(ConnectError::WriteError(WriteError::Deserializer(e))),
+        }
+    }
+
+    /// 记录 `ClientHello`：补齐身份、学习目标绑定、按 `client_id` 去重。
+    fn apply_client_hello(&mut self, id: u64, hello: ClientHello) {
+        let Some(position) = self.sessions.iter().position(|session| session.id == id) else {
+            return;
+        };
+        let client_id = hello.client_id.clone();
+        let peer = TargetPeer {
+            client_id: Some(client_id.as_str()),
+            serial: self.sessions[position].serial.as_deref(),
+            lan_ip: session_lan_ip(&self.sessions[position]),
+        };
+        let matched = self.target.match_peer(peer);
+
+        // `adb:<serial>` 与手机持久化 ID 的绑定：拔线后从 LAN 连回来仍命中。
+        if let Some(serial) = self.sessions[position].serial.clone() {
+            self.target.bind_client_id(&serial, &client_id);
+        }
+        // 已确认是目标的手机换路径（LAN <-> USB）后仍命中。
+        if matched.is_target && !self.target.is_empty() {
+            self.target.bind_target_client(&client_id);
+        }
+
+        info!(
+            "ClientHello received on session {id}: id={} name={} transport={}",
+            hello.client_id, hello.name, hello.transport_hint
+        );
+        self.sessions[position].hello = Some(hello);
+        self.sessions[position].identity = IdentityGate::Resolved;
+
+        self.dedup_client(id);
+
+        // 活跃会话的身份信息变了，刷新一次 UI。
+        if self.active == Some(id)
+            && let Some(msg) = self.connected_msg(id)
+        {
+            self.pending.push_back(msg);
+        }
+    }
+
+    /// 同一台手机同时从 USB 和 LAN 连进来时只保留一条：优先 USB，其次先到。
+    fn dedup_client(&mut self, new_id: u64) {
+        let Some(position) = self.sessions.iter().position(|session| session.id == new_id) else {
+            return;
+        };
+        let client_id = match self.sessions[position].hello.as_ref() {
+            Some(hello) if !hello.client_id.is_empty() => hello.client_id.clone(),
+            _ => return,
+        };
+        let new_wired = self.sessions[position].peer.ip().is_loopback();
+        let new_connected_at = self.sessions[position].connected_at;
+
+        let duplicate = self.sessions.iter().find_map(|session| {
+            if session.id == new_id {
+                return None;
+            }
+            let same_client = session
+                .hello
+                .as_ref()
+                .is_some_and(|hello| hello.client_id == client_id);
+            if !same_client {
+                return None;
+            }
+            Some(duplicate_to_close(
+                session.id,
+                session.peer.ip().is_loopback(),
+                session.connected_at,
+                new_id,
+                new_wired,
+                new_connected_at,
+            ))
+        });
+
+        if let Some(duplicate) = duplicate {
+            warn!("same phone {client_id} connected twice; closing session {duplicate}");
+            self.close_session(duplicate);
+        }
+    }
+
+    fn status_msg(&self) -> StreamerMsg {
+        match self.active.and_then(|id| self.connected_msg(id)) {
+            Some(msg) => msg,
+            None => StreamerMsg::Listening {
+                ip: Some(self.ip),
+                port: Some(self.port),
+            },
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum IdentityDecision {
-    Accept,
-    AcceptFallback,
-    Reject,
+/// 一次 `next()` 里任一就绪的事件。
+enum Event {
+    Accept(usize, io::Result<(TcpStream, SocketAddr)>),
+    Handshake(Option<HandshakeDone>),
+    Frame(u64, Option<io::Result<prost::bytes::Bytes>>),
+    Deadline,
 }
 
-/// 身份闸门的纯决策函数，便于单测覆盖所有分支。
-fn identity_decision(
-    target: &ConnectionTargetConfig,
-    hello: Option<&ClientHello>,
-    serial: Option<&str>,
-    lan_ip: Option<IpAddr>,
-    now: Instant,
-    deadline: Instant,
-) -> Option<IdentityDecision> {
+/// 参与活跃选择的一条会话。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ActiveCandidate {
+    id: u64,
+    connected_at: u64,
+    /// 身份已判定（`ClientHello`、物理命中或闸门超时）。
+    resolved: bool,
+    /// 命中的目标候选下标；`None` 表示不是目标。
+    target_rank: Option<usize>,
+}
+
+/// 单活跃选择（纯函数）：
+/// 1. 未配置目标：先到先得；
+/// 2. 有目标：命中的最高优先级（`rank` 最小），同优先级先到先得；
+/// 3. 目标都不在线：`fallback_any` 时先到先得，否则保持静音（`None`）。
+fn pick_active(target: &ConnectionTargetConfig, candidates: &[ActiveCandidate]) -> Option<u64> {
+    let resolved = || candidates.iter().filter(|candidate| candidate.resolved);
+
     if target.is_empty() {
-        return Some(IdentityDecision::Accept);
+        return resolved()
+            .min_by_key(|candidate| candidate.connected_at)
+            .map(|candidate| candidate.id);
     }
 
-    let matched = target.match_peer(TargetPeer {
-        client_id: hello.map(|hello| hello.client_id.as_str()),
-        serial,
-        lan_ip,
-    });
-    if matched.is_target {
-        return Some(IdentityDecision::Accept);
+    let best_target = resolved()
+        .filter(|candidate| candidate.target_rank.is_some())
+        .min_by_key(|candidate| {
+            (
+                candidate.target_rank.unwrap_or(usize::MAX),
+                candidate.connected_at,
+            )
+        });
+    if let Some(candidate) = best_target {
+        return Some(candidate.id);
     }
+
     if target.fallback_any {
-        // 有身份就立即按 fallback 接入；没有身份则等满闸门时间，
-        // 让新手机有机会先自报名称，再决定 fallback。
-        return (hello.is_some() || now >= deadline).then_some(IdentityDecision::AcceptFallback);
+        return resolved()
+            .min_by_key(|candidate| candidate.connected_at)
+            .map(|candidate| candidate.id);
     }
-    (now >= deadline).then_some(IdentityDecision::Reject)
+    None
+}
+
+/// 同一 `client_id` 的两条会话要关掉哪一条：优先保留 USB，其次先连接的。
+fn duplicate_to_close(
+    existing_id: u64,
+    existing_wired: bool,
+    existing_connected_at: u64,
+    new_id: u64,
+    new_wired: bool,
+    new_connected_at: u64,
+) -> u64 {
+    match (existing_wired, new_wired) {
+        (false, true) => existing_id,
+        (true, false) => new_id,
+        _ => {
+            if existing_connected_at <= new_connected_at {
+                new_id
+            } else {
+                existing_id
+            }
+        }
+    }
+}
+
+fn session_lan_ip(session: &Session) -> Option<IpAddr> {
+    (!session.peer.ip().is_loopback()).then_some(session.peer.ip())
+}
+
+/// CHECK 握手，带超时，避免慢连接阻塞其它会话。
+async fn handshake(stream: &mut TcpStream, addr: SocketAddr) -> bool {
+    let exchange = async {
+        let mut buf = [0u8; CHECK_1.len()];
+        stream.read_exact(&mut buf).await?;
+        if buf != CHECK_1.as_bytes() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "handshake magic mismatch: {} != {}",
+                    CHECK_1,
+                    String::from_utf8_lossy(&buf)
+                ),
+            ));
+        }
+        stream.write_all(CHECK_2.as_bytes()).await
+    };
+
+    match tokio::time::timeout(MAX_WAIT_TIME, exchange).await {
+        Ok(Ok(())) => {
+            info!("connection accepted, remote address: {addr}");
+            true
+        }
+        Ok(Err(e)) => {
+            warn!("handshake failed from {addr}: {e}; continuing to listen");
+            false
+        }
+        Err(_) => {
+            warn!("handshake timed out after {MAX_WAIT_TIME:?} from {addr}; dropping it");
+            false
+        }
+    }
 }
 
 /// Bind a listening socket with `SO_REUSEADDR` set, so a quick rebind after a
@@ -502,11 +1216,11 @@ impl StreamerTrait for TcpStreamer {
     }
 
     fn set_capture_demand(&mut self, enabled: bool) {
-        self.capture.set_demand(enabled);
+        self.demand = enabled;
     }
 
     fn set_capture_degraded(&mut self, degraded: bool) {
-        self.capture.set_degraded(degraded);
+        self.degraded = degraded;
     }
 
     fn set_window_visible(&mut self, visible: bool) {
@@ -517,401 +1231,26 @@ impl StreamerTrait for TcpStreamer {
     }
 
     fn status(&self) -> StreamerMsg {
-        match &self.state {
-            TcpStreamerState::Listening { .. } => StreamerMsg::Listening {
-                ip: Some(self.ip),
-                port: Some(self.port),
-            },
-            TcpStreamerState::Streaming { .. } => self.connected_msg(ConnectionMode::Tcp),
-        }
+        self.status_msg()
     }
 
     async fn next(&mut self) -> Result<Option<StreamerMsg>, ConnectError> {
-        let outcome = match &mut self.state {
-            TcpStreamerState::Listening { listener } => {
-                let (mut stream, addr) =
-                    listener.accept().await.map_err(ConnectError::CantAccept)?;
-
-                let mut buf1 = [0u8; CHECK_1.len()];
-
-                // 畸形连接（端口扫描、旧进程、随手 nc）不能把整个监听器
-                // 打掉：记录后继续 accept，保持“等待目标手机”的状态。
-                if let Err(e) = stream.read_exact(&mut buf1).await {
-                    warn!("handshake read failed from {addr}: {e}; continuing to listen");
-                    return Ok(None);
-                }
-
-                if buf1 != CHECK_1.as_bytes() {
-                    let s = String::from_utf8_lossy(&buf1);
-                    warn!(
-                        "handshake magic mismatch from {addr}: {} != {}; continuing to listen",
-                        CHECK_1, s
-                    );
-                    return Ok(None);
-                }
-
-                if let Err(e) = stream.write_all(CHECK_2.as_bytes()).await {
-                    warn!("handshake write failed to {addr}: {e}; continuing to listen");
-                    return Ok(None);
-                }
-
-                // Enable TCP keepalive so a peer that vanishes without sending
-                // FIN (e.g. Wi-Fi turned off) is detected instead of leaving the
-                // read blocked on a half-open socket. Keepalive is an optional
-                // hardening: if the platform rejects the option, warn and keep
-                // the connection going instead of turning a best-effort socket
-                // option into a fatal handshake failure.
-                let keepalive = TcpKeepalive::new()
-                    .with_time(self.keepalive.time_duration())
-                    .with_interval(self.keepalive.interval_duration())
-                    .with_retries(self.keepalive.retry_count());
-                if let Err(e) = SockRef::from(&stream).set_tcp_keepalive(&keepalive) {
-                    warn!(
-                        "failed to enable TCP keepalive ({e}); continuing without it, \
-                         half-open detection relies on EOF/IO errors"
-                    );
-                }
-
-                info!("connection accepted, remote address: {}", addr);
-                self.peer = Some(addr);
-                self.client_hello = None;
-
-                let mut framed = Framed::new(stream, LengthDelimitedCodec::new());
-
-                // On-demand handshake: only the TCP/ADB control channel sends
-                // Capture messages. If the feature is off we stay silent here
-                // and behave exactly like the legacy build.
-                if self.capture.enabled {
-                    self.capture.nonce = new_nonce();
-                    self.capture.state = CaptureLinkStatus::Negotiating;
-                    self.capture.ack_deadline = Some(Instant::now() + ACK_TIMEOUT);
-
-                    let hello = CaptureHello {
-                        protocol_version: CAPTURE_PROTOCOL_VERSION,
-                        capabilities: CAPTURE_CAPABILITIES_ON_DEMAND,
-                        nonce: self.capture.nonce,
-                        capture_enabled: self.capture.effective_demand(),
-                    };
-                    let envelope = CaptureEnvelope {
-                        payload: Some(Payload::Hello(hello)),
-                    };
-
-                    let payload = prost::bytes::Bytes::from(envelope.encode_to_vec());
-                    if let Err(e) = framed.send(payload).await {
-                        // Fail open: a hello write failure must not kill the audio
-                        // connection; the peer simply stays on always-on capture.
-                        warn!("failed to send CaptureHello: {e}; staying always-on");
-                        self.capture.state = CaptureLinkStatus::Legacy;
-                    } else {
-                        info!(
-                            "CaptureHello sent (nonce={}), awaiting ack within {:?}",
-                            self.capture.nonce, ACK_TIMEOUT
-                        );
-                    }
-                }
-
-                // 目标锁定：请求手机身份。旧手机会把这个 oneof 当未知字段
-                // 忽略；新手机在 ack 之后回 ClientHello。未配置目标时不发，
-                // 保持与旧版本完全一致的握手。
-                if self.target.is_empty() {
-                    self.identity = IdentityGate::NotRequired;
-                    self.announced = true;
-                } else {
-                    let request = CaptureEnvelope {
-                        payload: Some(Payload::IdentityRequest(IdentityRequest {})),
-                    };
-                    if let Err(e) = framed
-                        .send(prost::bytes::Bytes::from(request.encode_to_vec()))
-                        .await
-                    {
-                        warn!("failed to send IdentityRequest: {e}; target lock disabled");
-                        self.identity = IdentityGate::NotRequired;
-                        self.announced = true;
-                    } else {
-                        info!(
-                            "IdentityRequest sent, waiting up to {:?} for ClientHello",
-                            IDENTITY_TIMEOUT
-                        );
-                        self.identity = IdentityGate::Pending {
-                            deadline: Instant::now() + IDENTITY_TIMEOUT,
-                        };
-                        self.announced = false;
-                    }
-                }
-
-                self.state = TcpStreamerState::Streaming {
-                    framed,
-                    disconnect_loop_detecter: 0,
-                };
-
-                Outcome::Msg(if self.announced {
-                    Some(self.connected_msg(ConnectionMode::Tcp))
-                } else {
-                    None
-                })
-            }
-            TcpStreamerState::Streaming {
-                framed,
-                disconnect_loop_detecter: _,
-            } => {
-                // Flush a debounced demand change once the control channel is
-                // linked. Control frames are only ever written here, on TCP.
-                if self.capture.demand_dirty && self.capture.state == CaptureLinkStatus::Linked {
-                    self.capture.demand_dirty = false;
-                    let control = CaptureControl {
-                        enabled: self.capture.demand,
-                    };
-                    let envelope = CaptureEnvelope {
-                        payload: Some(Payload::Control(control)),
-                    };
-                    let payload = prost::bytes::Bytes::from(envelope.encode_to_vec());
-                    if let Err(e) = framed.send(payload).await {
-                        // Fail open: a control write failure keeps the previous
-                        // capture state instead of dropping the connection.
-                        warn!("failed to send CaptureControl: {e}; keeping previous state");
-                    } else {
-                        debug!("CaptureControl enabled={}", self.capture.demand);
-                    }
-                }
-
-                // 身份闸门超时：在读取下一帧之前先做决定，避免没有音频帧
-                // 时一直卡在 Pending。
-                if matches!(
-                    self.identity,
-                    IdentityGate::Pending { deadline, .. } if Instant::now() >= deadline
-                ) {
-                    return self.finish_identity(ConnectionMode::Tcp).await;
-                }
-
-                // While negotiating, race the read against the absolute ack
-                // deadline recorded when the Hello was sent. The deadline is
-                // not refreshed by incoming audio frames: a legacy peer that
-                // streams audio but never answers still degrades to always-on
-                // after ACK_TIMEOUT instead of staying Negotiating forever.
-                let ack_deadline = (self.capture.state == CaptureLinkStatus::Negotiating)
-                    .then_some(self.capture.ack_deadline)
-                    .flatten();
-                let identity_deadline = match &self.identity {
-                    IdentityGate::Pending { deadline, .. } => Some(*deadline),
-                    _ => None,
-                };
-                let read_deadline = match (ack_deadline, identity_deadline) {
-                    (Some(ack), Some(identity)) => Some(ack.min(identity)),
-                    (Some(ack), None) => Some(ack),
-                    (None, Some(identity)) => Some(identity),
-                    (None, None) => None,
-                };
-
-                let frame_result = match read_deadline {
-                    Some(deadline) => {
-                        match tokio::time::timeout_at(deadline.into(), framed.next()).await {
-                            Ok(inner) => inner,
-                            Err(_) => {
-                                if ack_deadline.is_some_and(|ack| Instant::now() >= ack) {
-                                    info!(
-                                        "no CaptureHelloAck within {ACK_TIMEOUT:?} of the Hello; \
-                                     legacy phone, fail-open always-on"
-                                    );
-                                    self.capture.ack_timed_out();
-                                    return Ok(Some(StreamerMsg::CaptureLink(
-                                        CaptureLinkStatus::Legacy,
-                                    )));
-                                }
-                                // 身份超时：交给下一轮开头的闸门判定处理。
-                                return Ok(None);
-                            }
-                        }
-                    }
-                    None => framed.next().await,
-                };
-
-                match frame_result {
-                    Some(Ok(frame)) => {
-                        // 身份帧带魔数前缀，优先于其它解码；避免把音频帧
-                        // 误判成空 ClientHello。
-                        if frame.len() >= IDENTITY_MAGIC.len()
-                            && &frame[..IDENTITY_MAGIC.len()] == IDENTITY_MAGIC
-                        {
-                            let pending_deadline = match &self.identity {
-                                IdentityGate::Pending { deadline, .. } => Some(*deadline),
-                                _ => None,
-                            };
-                            if let Some(deadline) = pending_deadline {
-                                match ClientHello::decode(&frame[IDENTITY_MAGIC.len()..]) {
-                                    Ok(hello) => {
-                                        info!(
-                                            "ClientHello received: id={} name={} transport={}",
-                                            hello.client_id, hello.name, hello.transport_hint
-                                        );
-                                        self.client_hello = Some(hello);
-                                        self.identity = IdentityGate::Pending { deadline };
-                                        return self.finish_identity(ConnectionMode::Tcp).await;
-                                    }
-                                    Err(e) => {
-                                        warn!("malformed ClientHello ignored: {e}");
-                                    }
-                                }
-                            }
-                            return Ok(None);
-                        }
-
-                        // A frame that decodes as a CaptureHelloAck is consumed in
-                        // every state. A mismatched or late ack must never reach
-                        // the audio decoder: the ack's varint fields clash with the
-                        // audio packet's length-delimited buffer, and a decoder
-                        // mismatch would surface as a Fatal deserializer error
-                        // that drops the stream.
-                        let mut ack_consumed = false;
-                        if let Ok(ack) = CaptureHelloAck::decode(&frame[..]) {
-                            match self.capture.state {
-                                CaptureLinkStatus::Negotiating
-                                    if ack_matches(&ack, self.capture.nonce) =>
-                                {
-                                    info!(
-                                        "CaptureHelloAck matched (nonce={}), on-demand linked",
-                                        ack.nonce
-                                    );
-                                    self.capture.state = CaptureLinkStatus::Linked;
-                                    self.capture.ack_deadline = None;
-                                    // Re-emit the current demand now that the
-                                    // control channel is live.
-                                    self.capture.demand_dirty = true;
-                                    return Ok(Some(StreamerMsg::CaptureLink(
-                                        CaptureLinkStatus::Linked,
-                                    )));
-                                }
-                                CaptureLinkStatus::Negotiating => {
-                                    warn!(
-                                        "CaptureHelloAck nonce/version mismatch (got {}, expected {}); \
-                                         legacy, fail-open",
-                                        ack.nonce, self.capture.nonce
-                                    );
-                                    self.capture.state = CaptureLinkStatus::Legacy;
-                                }
-                                other => {
-                                    warn!(
-                                        "late/stray CaptureHelloAck ignored (state={other:?}, ack nonce={})",
-                                        ack.nonce
-                                    );
-                                }
-                            }
-                            ack_consumed = true;
-                        }
-
-                        if ack_consumed {
-                            Outcome::Msg(None)
-                        } else if !self.identity_ready() {
-                            // 身份未判定前不把音频写进 playout，避免非目标
-                            // 手机在 800ms 闸门内混入声音。
-                            Outcome::Msg(None)
-                        } else {
-                            match AudioPacketMessage::decode(&frame[..]) {
-                                Ok(packet) => {
-                                    let buffer_size = packet.buffer.len();
-                                    let sample_rate = packet.sample_rate;
-
-                                    match self
-                                        .stream_config
-                                        .process_audio_packet(packet, &mut self.process_cache)
-                                    {
-                                        Ok(Some(buffer)) => {
-                                            debug!("received {} bytes", buffer_size);
-                                            Outcome::Msg(Some(StreamerMsg::UpdateAudioWave {
-                                                data: AudioPacketMessage::to_wave_data(
-                                                    &buffer,
-                                                    sample_rate,
-                                                ),
-                                            }))
-                                        }
-                                        _ => Outcome::Msg(None),
-                                    }
-                                }
-                                Err(e) => Outcome::Fatal(ConnectError::WriteError(
-                                    WriteError::Deserializer(e),
-                                )),
-                            }
-                        }
-                    }
-
-                    Some(Err(e)) => match e.kind() {
-                        io::ErrorKind::TimedOut => Outcome::Msg(None), // timeout use to check for input on stdin
-                        io::ErrorKind::WouldBlock => Outcome::Msg(None), // trigger on Linux when there is no stream input
-                        _ => {
-                            warn!("stream error: {e}, going back to listening");
-                            Outcome::Drop
-                        }
-                    },
-                    None => Outcome::Drop,
-                }
-            }
-        };
-
-        match outcome {
-            Outcome::Msg(msg) => Ok(msg),
-            Outcome::Drop => self.relisten().await,
-            Outcome::Fatal(e) => Err(e),
-        }
-    }
-}
-
-impl TcpStreamer {
-    /// Drop the active connection and rebind the same port, going back to
-    /// `Listening` with a bounded exponential backoff. Used after a recoverable
-    /// drop so another phone can reconnect without a manual Connect.
-    async fn relisten(&mut self) -> Result<Option<StreamerMsg>, ConnectError> {
-        info!(
-            "connection closed, waiting to listen again on {}",
-            self.port
-        );
-
-        let mut attempts = 0u32;
         loop {
-            match bind_reusable(self.ip, self.port).await {
-                Ok(listener) => {
-                    self.process_cache.clear();
-                    self.peer = None;
-                    self.identity = IdentityGate::NotRequired;
-                    self.client_hello = None;
-                    self.announced = false;
-                    self.state = TcpStreamerState::Listening { listener };
-
-                    info!(
-                        "TCP server listening on {}:{} after {} rebind attempt(s)",
-                        self.ip,
-                        self.port,
-                        attempts + 1
-                    );
-
-                    return Ok(Some(StreamerMsg::Listening {
-                        ip: Some(self.ip),
-                        port: Some(self.port),
-                    }));
-                }
-                Err(e) => {
-                    let delay = rebind_delay(attempts);
-
-                    if attempts >= REBIND_MAX_RETRIES {
-                        error!(
-                            "can't rebind {}:{} after {} attempts: {e}",
-                            self.ip,
-                            self.port,
-                            attempts + 1
-                        );
-                        return Err(e);
-                    }
-
-                    warn!(
-                        "can't rebind {}:{}: {e}; retry {}/{} in {:?}",
-                        self.ip,
-                        self.port,
-                        attempts + 1,
-                        REBIND_MAX_RETRIES,
-                        delay
-                    );
-                    tokio::time::sleep(delay).await;
-                    attempts += 1;
-                }
+            if let Some(msg) = self.pending.pop_front() {
+                return Ok(Some(msg));
             }
+
+            self.tick().await?;
+            if let Some(msg) = self.pending.pop_front() {
+                return Ok(Some(msg));
+            }
+
+            let Some(event) = self.wait_event().await else {
+                // 没有任何 listener / 会话 / deadline 可等：避免忙等。
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                return Ok(None);
+            };
+            self.handle_event(event).await?;
         }
     }
 }
@@ -925,28 +1264,30 @@ fn new_nonce() -> u32 {
     elapsed.as_secs() as u32 ^ elapsed.subsec_nanos()
 }
 
-/// Exponential backoff between rebind attempts: 500ms, 1s, 2s, 4s, capped at 5s.
-fn rebind_delay(attempt: u32) -> Duration {
-    let mut delay = REBIND_INITIAL_DELAY;
-    for _ in 0..attempt {
-        delay = delay
-            .saturating_mul(REBIND_BACKOFF_FACTOR)
-            .min(REBIND_MAX_DELAY);
-    }
-    delay
-}
-
-enum Outcome {
-    Msg(Option<StreamerMsg>),
-    /// the connection dropped; rebind the port and go back to listening
-    Drop,
-    /// unrecoverable protocol/device error, propagate to the runner
-    Fatal(ConnectError),
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn candidate(id: u64, connected_at: u64, resolved: bool, rank: Option<usize>) -> ActiveCandidate {
+        ActiveCandidate {
+            id,
+            connected_at,
+            resolved,
+            target_rank: rank,
+        }
+    }
+
+    fn target(ranked: bool) -> ConnectionTargetConfig {
+        if ranked {
+            ConnectionTargetConfig {
+                preferred: vec!["adb:9e779dea".into()],
+                fallback_any: false,
+                ..Default::default()
+            }
+        } else {
+            ConnectionTargetConfig::default()
+        }
+    }
 
     #[test]
     fn ack_timeout_is_800ms() {
@@ -955,151 +1296,11 @@ mod tests {
         assert_eq!(ACK_TIMEOUT, Duration::from_millis(800));
     }
 
-    fn client_hello(client_id: &str) -> ClientHello {
-        ClientHello {
-            client_id: client_id.to_string(),
-            name: "Test phone".into(),
-            model: "Test".into(),
-            transport_hint: "usb".into(),
-            protocol_version: 1,
-        }
-    }
-
-    #[test]
-    fn identity_gate_accepts_matching_adb_serial_without_client_hello() {
-        let target = ConnectionTargetConfig {
-            preferred: vec!["adb:9e779dea".into()],
-            fallback_any: false,
-            ..Default::default()
-        };
-        let now = Instant::now();
-
-        assert_eq!(
-            identity_decision(&target, None, Some("9e779dea"), None, now, now),
-            Some(IdentityDecision::Accept)
-        );
-    }
-
-    #[test]
-    fn identity_gate_accepts_matching_client_id_over_lan() {
-        let target = ConnectionTargetConfig {
-            preferred: vec!["id:phone-a".into()],
-            fallback_any: false,
-            ..Default::default()
-        };
-        let hello = client_hello("phone-a");
-        let now = Instant::now();
-
-        assert_eq!(
-            identity_decision(
-                &target,
-                Some(&hello),
-                None,
-                Some("192.168.3.26".parse().unwrap()),
-                now,
-                now
-            ),
-            Some(IdentityDecision::Accept)
-        );
-    }
-
-    #[test]
-    fn identity_gate_waits_then_rejects_non_target_without_fallback() {
-        let target = ConnectionTargetConfig {
-            preferred: vec!["adb:9e779dea".into()],
-            fallback_any: false,
-            ..Default::default()
-        };
-        let hello = client_hello("other-phone");
-        let now = Instant::now();
-        let deadline = now + IDENTITY_TIMEOUT;
-
-        assert_eq!(
-            identity_decision(&target, Some(&hello), Some("aaaa"), None, now, deadline),
-            None,
-            "still waiting for a ClientHello/timeout"
-        );
-        assert_eq!(
-            identity_decision(
-                &target,
-                Some(&hello),
-                Some("aaaa"),
-                None,
-                deadline,
-                deadline
-            ),
-            Some(IdentityDecision::Reject)
-        );
-    }
-
-    #[test]
-    fn identity_gate_allows_non_target_when_fallback_is_on() {
-        let target = ConnectionTargetConfig {
-            preferred: vec!["adb:9e779dea".into()],
-            fallback_any: true,
-            ..Default::default()
-        };
-        let hello = client_hello("other-phone");
-        let now = Instant::now();
-
-        assert_eq!(
-            identity_decision(&target, Some(&hello), Some("aaaa"), None, now, now),
-            Some(IdentityDecision::AcceptFallback)
-        );
-    }
-
-    #[test]
-    fn identity_gate_waits_for_identity_before_fallback_without_hello() {
-        let target = ConnectionTargetConfig {
-            preferred: vec!["adb:9e779dea".into()],
-            fallback_any: true,
-            ..Default::default()
-        };
-        let now = Instant::now();
-        let deadline = now + IDENTITY_TIMEOUT;
-
-        assert_eq!(
-            identity_decision(&target, None, Some("aaaa"), None, now, deadline),
-            None,
-            "wait for ClientHello so the UI can show the phone name"
-        );
-        assert_eq!(
-            identity_decision(&target, None, Some("aaaa"), None, deadline, deadline),
-            Some(IdentityDecision::AcceptFallback)
-        );
-    }
-
-    #[test]
-    fn no_target_bypasses_the_identity_gate() {
-        let target = ConnectionTargetConfig::default();
-        let now = Instant::now();
-
-        assert_eq!(
-            identity_decision(&target, None, None, None, now, now),
-            Some(IdentityDecision::Accept)
-        );
-    }
-
-    #[test]
-    fn identity_magic_prefixes_a_capture_reject() {
-        let reject = CaptureReject {
-            reason: RejectReason::NotTarget as i32,
-        };
-        let mut payload = Vec::from(*IDENTITY_MAGIC);
-        payload.extend(reject.encode_to_vec());
-
-        assert_eq!(&payload[..4], IDENTITY_MAGIC);
-        // 魔数后的 body 必须直接解码成 CaptureReject；不能再套一层
-        // CaptureEnvelope，否则手机端只会读到默认 reason=0。
-        let decoded = CaptureReject::decode(&payload[4..]).unwrap();
-        assert_eq!(decoded.reason, RejectReason::NotTarget as i32);
-    }
-
     #[test]
     fn ack_matches_version_and_nonce() {
         let ack = CaptureHelloAck {
             protocol_version: CAPTURE_PROTOCOL_VERSION,
-            capabilities: CAPTURE_CAPABILITIES_ON_DEMAND,
+            capabilities: CAPABILITIES_ON_DEMAND,
             nonce: 42,
         };
 
@@ -1109,54 +1310,17 @@ mod tests {
 
         let wrong_version = CaptureHelloAck {
             protocol_version: 9,
-            capabilities: CAPTURE_CAPABILITIES_ON_DEMAND,
+            capabilities: CAPABILITIES_ON_DEMAND,
             nonce: 42,
         };
         assert!(!ack_matches(&wrong_version, 42));
     }
 
     #[test]
-    fn disabled_channel_stays_inactive_and_ignores_demand() {
-        let mut channel = CaptureChannel::new(false);
-        assert_eq!(channel.state, CaptureLinkStatus::Inactive);
-
-        channel.set_demand(true);
-        // A disabled feature never marks a control frame dirty.
-        assert!(!channel.demand_dirty);
-    }
-
-    #[test]
-    fn demand_before_link_is_not_flushed() {
-        let mut channel = CaptureChannel::new(true);
-        channel.state = CaptureLinkStatus::Negotiating;
-
-        channel.set_demand(true);
-        assert!(!channel.demand_dirty);
-    }
-
-    #[test]
-    fn ack_timeout_falls_back_to_legacy_fail_open() {
-        let mut channel = CaptureChannel::new(true);
-        channel.state = CaptureLinkStatus::Negotiating;
-        channel.ack_deadline = Some(Instant::now() + ACK_TIMEOUT);
-        channel.demand = true;
-
-        channel.ack_timed_out();
-
-        assert_eq!(channel.state, CaptureLinkStatus::Legacy);
-        assert!(channel.ack_deadline.is_none());
-        // Cached demand survives, but must not produce a control frame.
-        assert!(!channel.demand_dirty);
-    }
-
-    #[test]
     fn ack_deadline_is_absolute_and_not_refreshed_by_incoming_frames() {
-        // The deadline is stamped when the Hello is sent. Continuous audio
-        // frames arriving during negotiation must not push it back: once the
-        // absolute instant passes, the channel reports timed out regardless of
-        // how many frames were consumed in between.
         let mut channel = CaptureChannel::new(true);
         let now = Instant::now();
+        channel.state = CaptureLinkStatus::Negotiating;
         channel.ack_deadline = Some(now + ACK_TIMEOUT);
 
         assert!(!channel.ack_deadline_elapsed(now));
@@ -1166,144 +1330,189 @@ mod tests {
     }
 
     #[test]
-    fn legacy_channel_keeps_demand_but_never_sends() {
+    fn ack_timeout_falls_back_to_legacy_fail_open() {
         let mut channel = CaptureChannel::new(true);
-        channel.state = CaptureLinkStatus::Legacy;
+        channel.state = CaptureLinkStatus::Negotiating;
+        channel.ack_deadline = Some(Instant::now() + ACK_TIMEOUT);
 
-        channel.set_demand(true);
-        // Legacy peer: the cached demand must not produce a control frame.
-        assert!(!channel.demand_dirty);
+        channel.ack_timed_out();
+
+        assert_eq!(channel.state, CaptureLinkStatus::Legacy);
+        assert!(channel.ack_deadline.is_none());
+        assert!(!channel.ack_deadline_elapsed(Instant::now() + ACK_TIMEOUT));
     }
 
     #[test]
-    fn linked_channel_marks_demand_dirty() {
-        let mut channel = CaptureChannel::new(true);
-        channel.state = CaptureLinkStatus::Linked;
-
-        channel.set_demand(true);
-        assert!(channel.demand_dirty);
+    fn disabled_channel_never_negotiates() {
+        let channel = CaptureChannel::new(false);
+        assert_eq!(channel.state, CaptureLinkStatus::Inactive);
+        assert!(channel.last_sent.is_none());
     }
 
     #[test]
-    fn degraded_forces_always_on_before_and_after_link() {
-        // Probe source unavailable / endpoint missing / COM failure / non-Windows
-        // all surface as Degraded; the phone-facing demand must be on in every
-        // state, both before the Hello and after linking.
-        let mut before_link = CaptureChannel::new(true);
-        before_link.state = CaptureLinkStatus::Negotiating;
+    fn identity_magic_prefixes_a_capture_reject() {
+        let reject = CaptureReject {
+            reason: RejectReason::Busy as i32,
+        };
+        let mut payload = Vec::from(*IDENTITY_MAGIC);
+        payload.extend(reject.encode_to_vec());
 
-        before_link.set_degraded(true);
-        assert!(before_link.effective_demand());
-        assert!(before_link.demand);
-        // Not linked yet: nothing to flush, but the cached demand is on.
-        assert!(!before_link.demand_dirty);
-
-        let mut linked = CaptureChannel::new(true);
-        linked.state = CaptureLinkStatus::Linked;
-        linked.set_demand(false);
-
-        linked.set_degraded(true);
-        // Degradation while linked flushes Control(true).
-        assert!(linked.demand_dirty);
-        assert!(linked.effective_demand());
+        assert_eq!(&payload[..4], IDENTITY_MAGIC);
+        // 魔数后的 body 必须直接解码成 CaptureReject；不能再套一层
+        // CaptureEnvelope，否则手机端只会读到默认 reason=0。
+        let decoded = CaptureReject::decode(&payload[4..]).unwrap();
+        assert_eq!(decoded.reason, RejectReason::Busy as i32);
     }
 
     #[test]
-    fn degraded_ignores_demand_false_so_phone_is_never_muted() {
-        let mut channel = CaptureChannel::new(true);
-        channel.state = CaptureLinkStatus::Linked;
-        channel.set_degraded(true);
-        channel.demand_dirty = false;
-
-        // A late/queued false demand must not pull the phone back to muted
-        // while the source is degraded.
-        channel.set_demand(false);
-        assert!(channel.demand, "degraded demand stays on");
-        assert!(channel.effective_demand());
-        assert!(!channel.demand_dirty);
-    }
-
-    #[test]
-    fn recovery_clears_degradation_and_allows_demand_false_again() {
-        let mut channel = CaptureChannel::new(true);
-        channel.state = CaptureLinkStatus::Linked;
-        channel.set_degraded(true);
-
-        // A later healthy snapshot clears degradation; normal demand resumes.
-        channel.set_degraded(false);
-        channel.set_demand(false);
-        assert!(!channel.degraded);
-        assert!(!channel.demand);
-        assert!(!channel.effective_demand());
-        assert!(channel.demand_dirty);
-    }
-
-    #[test]
-    fn degraded_demand_overrides_cached_off_demand_on_hello() {
-        // The Hello advertises the effective demand: a degraded session must
-        // send capture_enabled=true even if the last cached demand was off.
-        let mut channel = CaptureChannel::new(true);
-        channel.set_demand(false);
-        assert!(!channel.effective_demand());
-
-        channel.set_degraded(true);
-        assert!(channel.effective_demand());
-    }
-
-    #[test]
-    fn replayed_degraded_seed_starts_always_on() {
-        // Runner replay onto a fresh channel after a pre-Connect one-shot
-        // Degraded: degraded=true wins over the stale cached demand=false, so
-        // the Hello advertises always-on even before any Control frame arrives.
-        let mut channel = CaptureChannel::new(true);
-        channel.set_degraded(true);
-        channel.set_demand(false);
-
-        assert!(channel.degraded);
-        assert!(channel.demand);
-        assert!(channel.effective_demand());
-    }
-
-    #[test]
-    fn replayed_recovered_seed_starts_off_then_follows_demand() {
-        // Runner replay after recovery: the fresh channel starts idle, and
-        // subsequent demand updates drive it on and off normally.
-        let mut channel = CaptureChannel::new(true);
-        channel.set_degraded(false);
-        channel.set_demand(false);
-
-        assert!(!channel.degraded);
-        assert!(!channel.demand);
-        assert!(!channel.effective_demand());
-
-        channel.state = CaptureLinkStatus::Linked;
-        channel.set_demand(true);
-        assert!(channel.effective_demand());
-        assert!(channel.demand_dirty);
-
-        channel.set_demand(false);
-        assert!(!channel.effective_demand());
-    }
-
-    #[test]
-    fn rebind_delay_grows_then_caps() {
-        let cases = [
-            (0, 500),
-            (1, 1000),
-            (2, 2000),
-            (3, 4000),
-            (4, 5000),
-            (5, 5000),
-            (6, 5000),
-            (7, 5000),
+    fn no_target_picks_the_earliest_resolved_session() {
+        let config = target(false);
+        let candidates = [
+            candidate(2, 20, true, None),
+            candidate(1, 10, true, None),
+            candidate(3, 5, false, None),
         ];
 
-        for (attempt, expected_ms) in cases {
-            assert_eq!(
-                rebind_delay(attempt),
-                Duration::from_millis(expected_ms),
-                "attempt {attempt}"
-            );
-        }
+        assert_eq!(pick_active(&config, &candidates), Some(1));
+    }
+
+    #[test]
+    fn target_outranks_an_earlier_fallback_session() {
+        let config = ConnectionTargetConfig {
+            preferred: vec!["adb:9e779dea".into()],
+            fallback_any: true,
+            ..Default::default()
+        };
+        let candidates = [
+            candidate(1, 10, true, None),
+            candidate(2, 20, true, Some(0)),
+        ];
+
+        assert_eq!(pick_active(&config, &candidates), Some(2));
+    }
+
+    #[test]
+    fn lower_rank_wins_between_targets() {
+        let config = ConnectionTargetConfig {
+            preferred: vec!["lan:192.168.3.19".into(), "id:phone-a".into()],
+            fallback_any: false,
+            ..Default::default()
+        };
+        let candidates = [
+            candidate(1, 10, true, Some(1)),
+            candidate(2, 20, true, Some(0)),
+        ];
+
+        assert_eq!(pick_active(&config, &candidates), Some(2));
+    }
+
+    #[test]
+    fn same_rank_prefers_the_earlier_session() {
+        let config = ConnectionTargetConfig {
+            preferred: vec!["id:phone-a".into()],
+            fallback_any: true,
+            ..Default::default()
+        };
+        let candidates = [
+            candidate(1, 30, true, Some(0)),
+            candidate(2, 20, true, Some(0)),
+        ];
+
+        assert_eq!(pick_active(&config, &candidates), Some(2));
+    }
+
+    #[test]
+    fn strict_target_without_its_phone_stays_silent() {
+        let config = target(true);
+        let candidates = [candidate(1, 10, true, None)];
+
+        assert_eq!(pick_active(&config, &candidates), None);
+    }
+
+    #[test]
+    fn fallback_target_without_its_phone_uses_the_earliest() {
+        let config = ConnectionTargetConfig {
+            preferred: vec!["adb:9e779dea".into()],
+            fallback_any: true,
+            ..Default::default()
+        };
+        let candidates = [candidate(2, 20, true, None), candidate(1, 10, true, None)];
+
+        assert_eq!(pick_active(&config, &candidates), Some(1));
+    }
+
+    #[test]
+    fn unresolved_sessions_never_become_active() {
+        let config = target(false);
+        let candidates = [candidate(1, 10, false, None)];
+
+        assert_eq!(pick_active(&config, &candidates), None);
+    }
+
+    #[test]
+    fn reverse_port_map_keeps_assignments_stable() {
+        let mut map = ReversePortMap::new(54345, 4);
+
+        assert_eq!(
+            map.assign(&["a".into(), "b".into()]),
+            vec![("a".into(), 54345), ("b".into(), 54346)]
+        );
+        // 新设备加进来时，旧设备端口不变。
+        assert_eq!(
+            map.assign(&["b".into(), "a".into(), "c".into()]),
+            vec![
+                ("b".into(), 54346),
+                ("a".into(), 54345),
+                ("c".into(), 54347)
+            ]
+        );
+        assert_eq!(map.port_for("a"), Some(54345));
+        assert_eq!(map.serial_for_port(54346).as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn reverse_port_map_recycles_a_departed_device() {
+        let mut map = ReversePortMap::new(54345, 2);
+        map.assign(&["a".into(), "b".into()]);
+
+        // a 离线：端口回收给新设备 c。
+        assert_eq!(
+            map.assign(&["b".into(), "c".into()]),
+            vec![("b".into(), 54346), ("c".into(), 54345)]
+        );
+        assert_eq!(map.port_for("a"), None);
+    }
+
+    #[test]
+    fn reverse_port_map_skips_devices_beyond_the_lane_count() {
+        let mut map = ReversePortMap::new(54345, 2);
+
+        assert_eq!(
+            map.assign(&["a".into(), "b".into(), "c".into()]),
+            vec![("a".into(), 54345), ("b".into(), 54346)]
+        );
+        assert_eq!(map.port_for("c"), None);
+    }
+
+    #[test]
+    fn reverse_port_map_handles_port_overflow() {
+        let mut map = ReversePortMap::new(u16::MAX - 1, 4);
+        assert_eq!(map.lane_ports(), vec![u16::MAX - 1, u16::MAX]);
+
+        assert_eq!(
+            map.assign(&["a".into(), "b".into(), "c".into()]),
+            vec![("a".into(), u16::MAX - 1), ("b".into(), u16::MAX)]
+        );
+    }
+
+    #[test]
+    fn duplicate_keeps_the_wired_session() {
+        // 已有的 LAN 会话 vs 新的 USB 会话：保留 USB。
+        assert_eq!(duplicate_to_close(1, false, 10, 2, true, 20), 1);
+        // 已有的 USB 会话 vs 新的 LAN 会话：保留 USB。
+        assert_eq!(duplicate_to_close(1, true, 10, 2, false, 20), 2);
+        // 同为 USB / 同为 LAN：保留先连接的。
+        assert_eq!(duplicate_to_close(1, true, 10, 2, true, 20), 2);
+        assert_eq!(duplicate_to_close(1, true, 20, 2, true, 10), 1);
     }
 }

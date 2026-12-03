@@ -14,10 +14,11 @@ use crate::{
 use super::{
     AudioStream, ConnectError, StreamerTrait, TransportPath,
     adb_streamer::{
-        self, DeviceKind, ensure_reverse_proxy, probe_devices, remove_adb_reverse_proxy,
+        self, DeviceKind, ensure_reverse_proxy, probe_devices,
+        remove_other_lane_tunnels, remove_port_tunnels, remove_adb_reverse_proxy,
         reverse_mapping_present, start_adb_server, wake_android_app,
     },
-    tcp_streamer::{TcpStreamer, TcpStreamerState},
+    tcp_streamer::{MAX_SESSIONS, ReversePortMap, TcpStreamer},
 };
 
 /// How often the watcher re-reads `adb devices`. Kept at the same cadence as
@@ -119,6 +120,8 @@ pub struct AutoStreamer {
     fallback_ip: Option<IpAddr>,
     /// raised by the watcher when a cable appeared or its tunnel came back
     usb_kick: Arc<Notify>,
+    /// `serial -> loopback 端口` 的稳定分配，与 TcpStreamer 共享。
+    ports: Arc<Mutex<ReversePortMap>>,
 }
 
 /// Wake the phone app, backing off per serial across the whole process.
@@ -126,49 +129,57 @@ pub struct AutoStreamer {
 /// Shared by every wake path — the Auto watcher, the ADB watcher and the
 /// explicit-ADB startup — so a flapping cable cannot wake the phone on every
 /// replug just because the mode is not `Auto`.
+/// Returns whether a wake intent was actually sent. Callers use this to avoid
+/// kicking a LAN stream when the phone has not learned its new port yet.
 pub(crate) async fn wake_if_due(
     serial: &str,
     fallback_ip: Option<IpAddr>,
     port: u16,
     note: &mut Option<String>,
-) {
+) -> bool {
     let allowed = {
         let mut gate = wake_gate().lock().expect("wake gate poisoned");
         gate.allow(serial, Instant::now())
     };
     if !allowed {
         debug!("wake for {serial} deferred by the per-device backoff");
-        return;
+        return false;
     }
 
-    if let Err(e) = wake_android_app(serial, fallback_ip, port).await {
-        note_once(note, format!("can't wake AndroidMic on {serial}: {e}"));
+    match wake_android_app(serial, fallback_ip, port).await {
+        Ok(()) => true,
+        Err(e) => {
+            note_once(note, format!("can't wake AndroidMic on {serial}: {e}"));
+            false
+        }
     }
 }
 
 /// Log `note` only when it differs from the previous one, so a cable that stays
 /// plugged in without authorization produces one line instead of one per tick.
-fn note_once(last: &mut Option<String>, note: String) {
+pub(crate) fn note_once(last: &mut Option<String>, note: String) {
     if last.as_deref() != Some(note.as_str()) {
         warn!("{note}");
         *last = Some(note);
     }
 }
 
-/// Poll the wired device set and keep exactly one reverse tunnel alive.
+/// Poll the wired device set and keep one reverse tunnel per device.
 /// Attach and detach are edges; a tunnel that vanished under a still-attached
 /// device (`adb kill-server`, server restart, tunnel GC) is repaired on the
 /// next tick because the mapping is verified, not just the device list.
-#[allow(clippy::too_many_arguments)]
 fn spawn_device_watch(
-    port: u16,
+    ports: Arc<Mutex<ReversePortMap>>,
     fallback_ip: Option<IpAddr>,
     usb_kick: Arc<Notify>,
     target: ConnectionTargetConfig,
-    tunnel_serial: Arc<Mutex<Option<String>>>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut tunneled: Vec<String> = Vec::new();
+        // 当前已建好 tunnel 的 (serial, port)。
+        let mut tunneled: Vec<(String, u16)> = Vec::new();
+        // 目标设备 tunnel 已就绪、但 wake 被 backoff 跳过：后续 tick 重试，
+        // wake 真正发出后才 kick。
+        let mut kick_pending: Vec<String> = Vec::new();
         // 已经清理过旧 tunnel 的非目标设备，避免每 2s 重复执行 adb reverse。
         let mut cleaned: Vec<String> = Vec::new();
         // tracker per failure category: clearing one must not silence another
@@ -211,43 +222,64 @@ fn spawn_device_watch(
                 .map(|device| device.serial.as_str())
                 .collect();
 
-            // 目标锁定：只给命中目标的有线设备建 tunnel；只锁 LAN 时一台都不建。
-            let desired = target.wired_tunnel_candidates(&wired).unwrap_or_default();
-
-            // 移除不再需要的 tunnel，避免手机在切换目标后还能从旧 tunnel 拨进来。
-            for serial in tunneled
-                .iter()
-                .filter(|serial| !desired.contains(serial))
-                .cloned()
-                .collect::<Vec<_>>()
-            {
-                info!("wired device no longer targeted: {serial}; removing tunnel");
-                if let Err(e) = remove_adb_reverse_proxy(&serial, port).await {
-                    warn!("cannot remove adb proxy for {serial}: {e}");
+            // 多连接：所有有线设备各占一个 lane 端口；只锁 LAN 时一台都不建。
+            // 目标设备排在最前，保证它在“Wi-Fi 串流中插入 USB”时拿到 base
+            // 端口（手机 Auto 重连时打的默认端口），可以迁回 tunnel。
+            let mut desired = target.wired_tunnel_candidates(&wired).unwrap_or_default();
+            desired.sort_by_key(|serial| {
+                if target.is_empty() {
+                    return 0;
                 }
+                target
+                    .match_peer(TargetPeer {
+                        serial: Some(serial),
+                        ..Default::default()
+                    })
+                    .rank
+                    .unwrap_or(usize::MAX)
+            });
+
+            let assignments = {
+                let Ok(mut map) = ports.lock() else {
+                    tokio::time::sleep(DEVICE_POLL_INTERVAL).await;
+                    continue;
+                };
+                map.assign(&desired)
+            };
+            let lane_ports = ports.lock().map(|map| map.lane_ports()).unwrap_or_default();
+
+            // 端口变化 / 设备移除：按旧端口精确删除，避免手机拨到别人的 lane。
+            let stale: Vec<(String, u16)> = tunneled
+                .iter()
+                .filter(|(serial, port)| {
+                    !assignments
+                        .iter()
+                        .any(|(assigned, assigned_port)| assigned == serial && assigned_port == port)
+                })
+                .cloned()
+                .collect();
+            for (serial, port) in stale {
+                info!("wired device no longer targeted: {serial}; removing tunnel on {port}");
+                if let Err(e) = remove_adb_reverse_proxy(&serial, port).await {
+                    warn!("cannot remove adb proxy for {serial}:{port}: {e}");
+                }
+                kick_pending.retain(|pending| pending != &serial);
             }
 
             // 进程被强杀时 Drop 不会执行，上一次运行留下的 reverse 可能还在。
             // 目标为 LAN / 空闲的设备必须清掉旧 tunnel，否则手机 Auto 模式会
-            // 优先拨 loopback，被目标闸门拒绝后不会自动改走 Wi-Fi。
+            // 优先拨 loopback，连到不属于自己的 lane。
             for serial in wired.iter().filter(|serial| !desired.contains(serial)) {
                 if cleaned.contains(serial) {
                     continue;
                 }
-                match remove_adb_reverse_proxy(serial, port).await {
-                    // 只有真正删掉才记账；失败时下一轮继续重试，避免残留
-                    // tunnel 让非目标手机反复拨 loopback 被拒。
-                    Ok(()) => cleaned.push(serial.clone()),
-                    Err(e) => note_once(
-                        &mut tunnel_note,
-                        format!("cannot clean stale adb proxy for {serial}: {e}"),
-                    ),
-                }
+                remove_port_tunnels(serial, &lane_ports).await;
+                cleaned.push(serial.clone());
             }
             cleaned.retain(|serial| wired.contains(serial) && !desired.contains(serial));
 
-            let mut established: Vec<String> = Vec::new();
-            for serial in &desired {
+            let mut established: Vec<(String, u16)> = Vec::new();
+            for (serial, port) in &assignments {
                 let is_target = target.is_empty()
                     || target
                         .match_peer(TargetPeer {
@@ -255,20 +287,35 @@ fn spawn_device_watch(
                             ..Default::default()
                         })
                         .is_target;
-                if !tunneled.contains(serial) {
-                    info!("wired device selected: {serial} (target={is_target})");
-                    match ensure_reverse_proxy(serial, port).await {
+                let already = tunneled
+                    .iter()
+                    .any(|(known, known_port)| known == serial && known_port == port);
+                if !already {
+                    info!("wired device selected: {serial} on port {port} (target={is_target})");
+                    match ensure_reverse_proxy(serial, *port).await {
                         Ok(()) => {
-                            established.push(serial.clone());
+                            remove_other_lane_tunnels(serial, *port, &lane_ports).await;
+                            established.push((serial.clone(), *port));
                             // The phone cannot see the cable, so a stream
                             // already running over Wi-Fi has to be told by
-                            // the only side that noticed the attach. Only a
-                            // real target may preempt the current stream;
-                            // fallback devices must not.
+                            // the only side that noticed the attach. Wake
+                            // first so the phone learns its own port before
+                            // the socket is closed; only kick when the wake
+                            // actually went out, otherwise the phone would
+                            // re-dial a stale port and land on another lane.
+                            let woke =
+                                wake_if_due(serial, fallback_ip, *port, &mut wake_note).await;
+                            // Only a real target may preempt the current
+                            // stream; fallback devices must not.
                             if is_target {
-                                usb_kick.notify_one();
+                                if woke {
+                                    usb_kick.notify_one();
+                                } else if !kick_pending.contains(serial) {
+                                    // Wake was throttled: retry next tick and
+                                    // kick only once the port reached the phone.
+                                    kick_pending.push(serial.clone());
+                                }
                             }
-                            wake_if_due(serial, fallback_ip, port, &mut wake_note).await;
                         }
                         Err(e) => note_once(
                             &mut tunnel_note,
@@ -276,20 +323,28 @@ fn spawn_device_watch(
                         ),
                     }
                 } else {
-                    match reverse_mapping_present(serial, port).await {
-                        Ok(true) => established.push(serial.clone()),
+                    match reverse_mapping_present(serial, *port).await {
+                        Ok(true) => established.push((serial.clone(), *port)),
                         Ok(false) => {
-                            info!("adb reverse tunnel missing for {serial}; rebuilding");
-                            match ensure_reverse_proxy(serial, port).await {
+                            info!("adb reverse tunnel missing for {serial}:{port}; rebuilding");
+                            match ensure_reverse_proxy(serial, *port).await {
                                 Ok(()) => {
-                                    established.push(serial.clone());
-                                    if is_target {
-                                        usb_kick.notify_one();
-                                    }
+                                    established.push((serial.clone(), *port));
                                     // The tunnel coming back does not mean the
                                     // phone is still streaming: an adb server
-                                    // restart took the app down with it.
-                                    wake_if_due(serial, fallback_ip, port, &mut wake_note).await;
+                                    // restart took the app down with it. Wake
+                                    // before the kick for the same reason as
+                                    // the attach path above.
+                                    let woke =
+                                        wake_if_due(serial, fallback_ip, *port, &mut wake_note)
+                                            .await;
+                                    if is_target {
+                                        if woke {
+                                            usb_kick.notify_one();
+                                        } else if !kick_pending.contains(serial) {
+                                            kick_pending.push(serial.clone());
+                                        }
+                                    }
                                 }
                                 Err(e) => note_once(
                                     &mut tunnel_note,
@@ -305,25 +360,25 @@ fn spawn_device_watch(
                 }
             }
 
-            if let Ok(mut hint) = tunnel_serial.lock() {
-                *hint = (established.len() == 1).then(|| established[0].clone());
-            }
-
             if wired.len() > 1 {
                 let note = if target.is_empty() {
                     format!(
-                        "{} wired devices attached; routing the stream over {} only",
+                        "{} wired devices attached; keeping {} standby session(s)",
                         wired.len(),
-                        desired
-                            .first()
-                            .cloned()
-                            .unwrap_or_else(|| "no device".to_string())
+                        assignments.len().saturating_sub(1)
                     )
                 } else {
                     format!(
                         "{} wired devices attached; target lock selects {:?}",
                         wired.len(),
                         desired
+                            .iter()
+                            .filter(|serial| target.match_peer(TargetPeer {
+                                serial: Some(serial),
+                                ..Default::default()
+                            })
+                            .is_target)
+                            .collect::<Vec<_>>()
                     )
                 };
                 note_once(&mut multi_note, note);
@@ -351,12 +406,38 @@ fn spawn_device_watch(
                 note_once(&mut unauthorized_note, note);
             }
 
-            if tunneled != desired {
-                if desired.is_empty() && !tunneled.is_empty() {
-                    info!("USB link lost; waiting for the phone over Wi-Fi");
+            // wake 被 backoff 跳过的目标设备：等 backoff 到期后重试，成功再
+            // kick，避免手机先拨旧端口落到别的 lane。
+            let mut woken = Vec::new();
+            for (serial, port) in &assignments {
+                if !kick_pending.contains(serial) {
+                    continue;
                 }
-                tunneled = desired;
+                let is_target = target
+                    .match_peer(TargetPeer {
+                        serial: Some(serial),
+                        ..Default::default()
+                    })
+                    .is_target;
+                if !is_target {
+                    continue;
+                }
+                if wake_if_due(serial, fallback_ip, *port, &mut wake_note).await {
+                    usb_kick.notify_one();
+                    woken.push(serial.clone());
+                }
             }
+            kick_pending.retain(|serial| {
+                !woken.contains(serial)
+                    && assignments
+                        .iter()
+                        .any(|(assigned, _)| assigned == serial)
+            });
+
+            if established.is_empty() && !tunneled.is_empty() && assignments.is_empty() {
+                info!("USB link lost; waiting for the phone over Wi-Fi");
+            }
+            tunneled = established;
 
             tokio::time::sleep(DEVICE_POLL_INTERVAL).await;
         }
@@ -373,7 +454,10 @@ pub async fn new(
 ) -> Result<AutoStreamer, ConnectError> {
     // Wildcard bind: serves the LAN like `Tcp` did, and loopback for the
     // `adb reverse` tunnel, on the same socket.
-    let tunnel_serial = Arc::new(Mutex::new(None));
+    let ports = Arc::new(Mutex::new(ReversePortMap::new(
+        port,
+        MAX_SESSIONS as u16,
+    )));
     let tcp_streamer = tcp_streamer::new(
         IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         port,
@@ -381,7 +465,8 @@ pub async fn new(
         keepalive,
         on_demand_enabled,
         target.clone(),
-        tunnel_serial.clone(),
+        MAX_SESSIONS as u16,
+        ports.clone(),
     )
     .await?;
     let port = tcp_streamer.port;
@@ -395,19 +480,14 @@ pub async fn new(
     }
 
     let usb_kick = Arc::new(Notify::new());
-    let device_watch = spawn_device_watch(
-        port,
-        fallback_ip,
-        usb_kick.clone(),
-        target.clone(),
-        tunnel_serial,
-    );
+    let device_watch = spawn_device_watch(ports.clone(), fallback_ip, usb_kick.clone(), target.clone());
 
     Ok(AutoStreamer {
         tcp_streamer,
         device_watch,
         fallback_ip,
         usb_kick,
+        ports,
     })
 }
 
@@ -425,7 +505,7 @@ impl AutoStreamer {
 
 impl StreamerTrait for AutoStreamer {
     async fn next(&mut self) -> Result<Option<StreamerMsg>, ConnectError> {
-        let was_streaming = matches!(&self.tcp_streamer.state, TcpStreamerState::Streaming { .. });
+        let was_streaming = self.tcp_streamer.is_streaming();
 
         // A cable that appears mid-stream cannot be picked up by the phone: it
         // holds a live socket to the LAN address and, with no way to observe
@@ -501,20 +581,21 @@ impl StreamerTrait for AutoStreamer {
     }
 
     fn status(&self) -> StreamerMsg {
-        match &self.tcp_streamer.state {
-            TcpStreamerState::Listening { .. } => StreamerMsg::Listening {
-                // The bind is wildcard; the address worth showing is the one
-                // the phone dials when the cable is out.
-                ip: self.fallback_ip,
-                port: Some(self.tcp_streamer.port),
-            },
-            TcpStreamerState::Streaming { .. } => StreamerMsg::Connected {
+        if self.tcp_streamer.is_streaming() {
+            StreamerMsg::Connected {
                 ip: self.tcp_streamer.peer_addr().map(|peer| peer.ip()),
                 port: Some(self.tcp_streamer.port),
                 mode: ConnectionMode::Auto,
                 path: self.path(),
                 client: None,
-            },
+            }
+        } else {
+            StreamerMsg::Listening {
+                // The bind is wildcard; the address worth showing is the one
+                // the phone dials when the cable is out.
+                ip: self.fallback_ip,
+                port: Some(self.tcp_streamer.port),
+            }
         }
     }
 }
@@ -522,14 +603,13 @@ impl StreamerTrait for AutoStreamer {
 impl Drop for AutoStreamer {
     fn drop(&mut self) {
         self.device_watch.abort();
-        let port = self.tcp_streamer.port;
+        let ports = self.ports.clone();
         tokio::spawn(async move {
+            let lane_ports = ports.lock().map(|map| map.lane_ports()).unwrap_or_default();
             let devices = adb_streamer::get_wired_devices().await.unwrap_or_default();
 
             for device_id in devices {
-                if let Err(e) = remove_adb_reverse_proxy(&device_id, port).await {
-                    warn!("cannot remove adb proxy for device {device_id}: {e}");
-                }
+                remove_port_tunnels(&device_id, &lane_ports).await;
             }
         });
     }

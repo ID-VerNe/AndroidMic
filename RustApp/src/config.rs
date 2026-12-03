@@ -77,6 +77,12 @@ pub struct ConnectionTargetConfig {
     /// `client_id` 仍能命中同一个目标；不写回配置文件。
     #[serde(skip)]
     pub bound_client_ids: HashMap<String, String>,
+    /// 运行时学到的“目标手机 client_id”。
+    ///
+    /// 目标手机换一条路径（LAN ↔ USB）后，物理地址对不上，但 `client_id`
+    /// 不变；任何以目标身份接入过的手机都记在这里，重连仍命中。不写回配置。
+    #[serde(skip)]
+    pub bound_target_ids: Vec<String>,
 }
 
 impl Default for ConnectionTargetConfig {
@@ -86,6 +92,7 @@ impl Default for ConnectionTargetConfig {
             fallback_any: true,
             recent_lan: Vec::new(),
             bound_client_ids: HashMap::new(),
+            bound_target_ids: Vec::new(),
         }
     }
 }
@@ -114,36 +121,15 @@ impl ConnectionTargetConfig {
     }
 
     /// 在给定候选里挑出应建立 tunnel 的 serial。返回 `None` 表示不建任何 tunnel。
+    ///
+    /// 多连接：每台有线设备都建独立 tunnel（端口由 `ReversePortMap` 分配），
+    /// 非目标设备留在线上当 standby，因此这里不再按目标收窄。只锁 LAN 时
+    /// 仍然一台都不建，避免插拔 USB 影响正在工作的 Wi-Fi 流。
     pub fn wired_tunnel_candidates(&self, wired: &[String]) -> Option<Vec<String>> {
-        if wired.is_empty() {
+        if wired.is_empty() || !self.wants_wired_tunnel() {
             return None;
         }
-        if self.is_empty() {
-            return Some(vec![wired[0].clone()]);
-        }
-        if !self.wants_wired_tunnel() {
-            return None;
-        }
-
-        let specs = self.specs();
-        let adb_specs: Vec<&str> = specs
-            .iter()
-            .filter_map(|spec| match spec {
-                TargetSpec::Adb(serial) => Some(serial.as_str()),
-                _ => None,
-            })
-            .collect();
-        let matched: Vec<String> = wired
-            .iter()
-            .filter(|serial| adb_specs.iter().any(|spec| spec == serial))
-            .cloned()
-            .collect();
-        if !matched.is_empty() {
-            return Some(matched);
-        }
-
-        // 目标有线手机不在线：只有 fallback 允许时才占用第一台有线设备。
-        self.fallback_any.then(|| vec![wired[0].clone()])
+        Some(wired.to_vec())
     }
 
     /// 手动 ADB 模式下要建立 tunnel 的 serial 列表。
@@ -189,6 +175,13 @@ impl ConnectionTargetConfig {
         if !serial.is_empty() && !client_id.is_empty() {
             self.bound_client_ids
                 .insert(serial.to_string(), client_id.to_string());
+        }
+    }
+
+    /// 记录一台已确认是目标的手机 `client_id`，供换路径后继续命中。
+    pub fn bind_target_client(&mut self, client_id: &str) {
+        if !client_id.is_empty() && !self.bound_target_ids.iter().any(|id| id == client_id) {
+            self.bound_target_ids.push(client_id.to_string());
         }
     }
 
@@ -298,6 +291,17 @@ impl ConnectionTargetConfig {
                     is_target: true,
                 };
             }
+        }
+
+        // 目标手机换路径：物理地址不再命中，但之前确认过的 client_id 仍然有效。
+        if let Some(client_id) = peer.client_id
+            && self.bound_target_ids.iter().any(|id| id == client_id)
+        {
+            return TargetMatch {
+                rank: Some(0),
+                matched_by: Some(format!("id:{client_id}")),
+                is_target: true,
+            };
         }
 
         TargetMatch {
@@ -919,10 +923,10 @@ endpoint_id = "Whisper Cable"
         assert!(target.is_empty());
         assert!(target.fallback_any);
         assert!(target.wants_wired_tunnel());
-        // No configured target: the first wired device is used like before.
+        // No configured target: every wired device gets its own tunnel.
         assert_eq!(
             target.wired_tunnel_candidates(&["a".into(), "b".into()]),
-            Some(vec!["a".into()])
+            Some(vec!["a".into(), "b".into()])
         );
     }
 
@@ -1046,13 +1050,17 @@ endpoint_id = "Whisper Cable"
     }
 
     #[test]
-    fn missing_adb_target_falls_back_only_when_allowed() {
+    fn missing_adb_target_still_tunnels_every_wired_device() {
+        // 多连接：目标之外的有线设备也要留在线上当 standby，因此照样建 tunnel。
         let strict = ConnectionTargetConfig {
             preferred: vec!["adb:aaaa".into()],
             fallback_any: false,
             ..Default::default()
         };
-        assert_eq!(strict.wired_tunnel_candidates(&["bbbb".into()]), None);
+        assert_eq!(
+            strict.wired_tunnel_candidates(&["bbbb".into()]),
+            Some(vec!["bbbb".into()])
+        );
 
         let relaxed = ConnectionTargetConfig {
             fallback_any: true,
@@ -1065,7 +1073,7 @@ endpoint_id = "Whisper Cable"
     }
 
     #[test]
-    fn adb_target_tunnels_only_the_matching_serial() {
+    fn adb_target_tunnels_every_wired_serial() {
         let target = ConnectionTargetConfig {
             preferred: vec!["adb:bbbb".into()],
             fallback_any: false,
@@ -1074,7 +1082,45 @@ endpoint_id = "Whisper Cable"
 
         assert_eq!(
             target.wired_tunnel_candidates(&["aaaa".into(), "bbbb".into()]),
-            Some(vec!["bbbb".into()])
+            Some(vec!["aaaa".into(), "bbbb".into()])
+        );
+    }
+
+    #[test]
+    fn target_client_id_survives_a_path_change() {
+        // `lan:` 目标先经 Wi-Fi 命中，之后同一台手机走 USB：物理地址对不上，
+        // 但运行时学到的 client_id 仍然命中。
+        let mut target = ConnectionTargetConfig {
+            preferred: vec!["lan:192.168.3.19".into()],
+            fallback_any: false,
+            ..Default::default()
+        };
+        let lan_peer = TargetPeer {
+            client_id: Some("phone-a"),
+            lan_ip: Some("192.168.3.19".parse().unwrap()),
+            serial: None,
+        };
+        assert!(target.match_peer(lan_peer).is_target);
+        target.bind_target_client("phone-a");
+
+        let usb_peer = TargetPeer {
+            client_id: Some("phone-a"),
+            lan_ip: None,
+            serial: Some("9e779dea"),
+        };
+        let matched = target.match_peer(usb_peer);
+        assert!(matched.is_target);
+        assert_eq!(matched.matched_by.as_deref(), Some("id:phone-a"));
+
+        // 别的手机不能借用这个身份。
+        assert!(
+            !target
+                .match_peer(TargetPeer {
+                    client_id: Some("phone-b"),
+                    serial: Some("392QBFDR222L5"),
+                    ..Default::default()
+                })
+                .is_target
         );
     }
 

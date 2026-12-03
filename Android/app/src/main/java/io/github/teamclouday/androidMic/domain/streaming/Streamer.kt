@@ -38,4 +38,10 @@ interface Streamer {
 
     /** Attach the on-demand control listener. Default: unsupported, ignored. */
     fun setCaptureListener(listener: CaptureListener) {}
+
+    /**
+     * PC 通过 remote wake 告知本机专属的 loopback 端口。默认忽略；`AUTO`
+     * 用它更新下一次重连的目标端口（多设备时每台手机端口不同）。
+     */
+    fun updatePort(port: Int) {}
 }

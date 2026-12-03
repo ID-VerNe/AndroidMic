@@ -27,6 +27,7 @@ class TcpStreamer(
     private val scope: CoroutineScope,
     private val tag: String,
     private val ip: String,
+    @Volatile
     private var port: Int,
     /** LAN address tried after loopback in `AUTO`; null means USB only. */
     private val fallbackIp: String? = null,
@@ -131,6 +132,18 @@ class TcpStreamer(
 
     override fun setCaptureListener(listener: CaptureListener) {
         captureListener = listener
+    }
+
+    /**
+     * PC 会为每台有线设备分配独立端口；remote wake 带着这个端口，重连时
+     * 必须拨它才能经自己的 `adb reverse` tunnel 回到 PC。只影响后续连接，
+     * 当前 socket 不动。
+     */
+    override fun updatePort(port: Int) {
+        if (this.port != port) {
+            Log.d(tag, "port updated: ${this.port} -> $port")
+            this.port = port
+        }
     }
 
     // connect to server
