@@ -19,6 +19,7 @@ use tokio_util::codec::{Framed, LengthDelimitedCodec};
 use crate::{
     audio::{
         asrc::PacketTiming,
+        dump::MixDump,
         mixer::{MIX_TICK_MS, Mixer, interleave},
         process::{ProcessCache, process_audio_packet_buffer},
     },
@@ -46,6 +47,10 @@ const CAPABILITIES_ON_DEMAND: u32 = 1;
 const CAPABILITIES_TIMESTAMPED_AUDIO: u32 = 2;
 /// 电平上报间隔；UI 电平条按这个节奏刷新。
 const MIX_LEVEL_INTERVAL_MS: u64 = 100;
+/// 混音 tick 迟到多久算异常：事件循环被阻塞才会出现，是长跑要抓的信号。
+const MIX_TICK_LATE_WARN_MS: u64 = 50;
+/// 单个事件的处理耗时超过它就记录，用来定位卡顿来源。
+const EVENT_SLOW_WARN_MS: u64 = 40;
 /// How long the PC waits for a matching `CaptureHelloAck` before treating the
 /// peer as a legacy always-on phone.
 const ACK_TIMEOUT: Duration = Duration::from_millis(800);
@@ -378,6 +383,15 @@ pub async fn new(
         .sample_rate
         .to_number() as usize;
 
+    let mut mixer = Mixer::new(mix_channels, mix_rate);
+    if mix_mode {
+        // 诊断落盘只在显式设置环境变量时启用，默认不产生任何 IO。
+        if let Some(dump) = MixDump::from_env(mix_rate, mix_channels, mixer.tick_frames()) {
+            info!("mix dump enabled: {}", dump.dir().display());
+            mixer.enable_dump(dump);
+        }
+    }
+
     Ok(TcpStreamer {
         ip,
         port: base,
@@ -399,7 +413,7 @@ pub async fn new(
         handshake_rx,
         handshakes_in_flight: 0,
         mix_mode,
-        mixer: Mixer::new(mix_channels, mix_rate),
+        mixer,
         next_mix: Instant::now() + Duration::from_millis(MIX_TICK_MS),
         last_mix: Instant::now(),
         mix_clients,
@@ -712,6 +726,16 @@ impl TcpStreamer {
             let lane = self.mixer.ensure_lane(id);
             lane.set_gain(gain);
             lane.set_muted(muted);
+            // 诊断 dump 的 meta 需要设备身份；未启用 dump 时这只是几次空查表。
+            let identity = self
+                .sessions
+                .iter()
+                .find(|session| session.id == id)
+                .and_then(|session| session.hello.as_ref());
+            if let Some(hello) = identity {
+                self.mixer
+                    .set_dump_lane_info(id, &hello.client_id, &hello.name);
+            }
         }
         if was_empty && !self.mixer.is_empty() {
             // 混音刚启用：从当下开始计时，避免首帧按历史流逝时间一次灌入一大段。
@@ -1404,6 +1428,19 @@ impl TcpStreamer {
     fn advance_mix(&mut self) {
         let now = Instant::now();
         let elapsed = now.saturating_duration_since(self.last_mix);
+        // tick 迟到说明事件循环被上一次事件阻塞过：这是 30 分钟长跑要抓的信号。
+        let late = now.saturating_duration_since(self.next_mix);
+        // `elapsed` 也超过阈值才算卡顿：混音刚启用时 `next_mix` 还是旧时刻，
+        // 第一次 tick 的 late 很大但 elapsed 接近 0，属于正常启动。
+        if late > Duration::from_millis(MIX_TICK_LATE_WARN_MS)
+            && elapsed > Duration::from_millis(MIX_TICK_LATE_WARN_MS)
+        {
+            warn!(
+                "mix tick late by {:.1} ms (last interval {:.1} ms)",
+                late.as_secs_f64() * 1000.0,
+                elapsed.as_secs_f64() * 1000.0
+            );
+        }
         self.last_mix = now;
         self.next_mix = now + Duration::from_millis(MIX_TICK_MS);
 
@@ -1492,6 +1529,19 @@ enum Event {
     Frame(u64, Option<io::Result<prost::bytes::Bytes>>),
     Deadline,
     MixTick,
+}
+
+impl Event {
+    /// 诊断日志里的事件名；不打印 payload，避免每个事件都格式化大缓冲。
+    fn label(&self) -> &'static str {
+        match self {
+            Event::Accept(..) => "accept",
+            Event::Handshake(..) => "handshake",
+            Event::Frame(..) => "frame",
+            Event::Deadline => "deadline",
+            Event::MixTick => "mix_tick",
+        }
+    }
 }
 
 /// 参与活跃选择的一条会话。
@@ -1722,7 +1772,14 @@ impl StreamerTrait for TcpStreamer {
             || self.mixer.tick_frames() != tick_frames
         {
             self.mix_mode = mix_mode;
-            self.mixer = Mixer::new(channels, rate);
+            let mut mixer = Mixer::new(channels, rate);
+            if mix_mode {
+                if let Some(dump) = MixDump::from_env(rate, channels, mixer.tick_frames()) {
+                    info!("mix dump enabled: {}", dump.dir().display());
+                    mixer.enable_dump(dump);
+                }
+            }
+            self.mixer = mixer;
         }
         self.refresh_mix_lanes();
     }
@@ -1775,7 +1832,15 @@ impl StreamerTrait for TcpStreamer {
                 tokio::time::sleep(Duration::from_millis(100)).await;
                 return Ok(None);
             };
-            self.handle_event(event).await?;
+            // 事件循环是单线程的：任何一次处理卡住都会让混音 tick 迟到。
+            let label = event.label();
+            let started = Instant::now();
+            let result = self.handle_event(event).await;
+            let spent = started.elapsed();
+            if spent > Duration::from_millis(EVENT_SLOW_WARN_MS) {
+                warn!("event {label} took {:.1} ms", spent.as_secs_f64() * 1000.0);
+            }
+            result?;
         }
     }
 }

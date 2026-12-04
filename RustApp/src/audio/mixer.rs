@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 
 use super::asrc::{AsrcBuffer, ClockTracker, PacketTiming};
+use super::dump::MixDump;
 
 /// 混音 tick 周期（毫秒）。
 pub const MIX_TICK_MS: u64 = 10;
@@ -131,6 +132,8 @@ pub struct Mixer {
     mixed: Vec<f32>,
     /// 触发软限幅的样本数，用于诊断。
     pub limiter_hits: u64,
+    /// 诊断落盘；只有设置了 `ANDROIDMIC_MIX_DUMP` 才存在。
+    dump: Option<MixDump>,
 }
 
 impl Mixer {
@@ -146,6 +149,7 @@ impl Mixer {
             scratch: vec![0.0; tick_frames * channels],
             mixed: vec![0.0; tick_frames * channels],
             limiter_hits: 0,
+            dump: None,
         }
     }
 
@@ -189,6 +193,18 @@ impl Mixer {
         self.lanes.clear();
     }
 
+    /// 启用诊断落盘；只由 `TcpStreamer` 在设置了 `ANDROIDMIC_MIX_DUMP` 时调用。
+    pub fn enable_dump(&mut self, dump: MixDump) {
+        self.dump = Some(dump);
+    }
+
+    /// 记录 lane 与手机身份的对应关系，落进 dump 的 meta.json。
+    pub fn set_dump_lane_info(&mut self, id: u64, client_id: &str, name: &str) {
+        if let Some(dump) = self.dump.as_mut() {
+            dump.set_lane_info(id, client_id, name);
+        }
+    }
+
     /// 取各 lane 自上次读取以来的峰值并清零；按固定节奏调用即可得到区间最大值。
     pub fn take_levels(&mut self) -> Vec<(u64, f32)> {
         self.lanes
@@ -211,8 +227,11 @@ impl Mixer {
         self.mixed.resize(samples, 0.0);
         self.mixed.fill(0.0);
 
-        for lane in self.lanes.values_mut() {
+        for (id, lane) in self.lanes.iter_mut() {
             lane.take(frames, &mut self.scratch);
+            if let Some(dump) = self.dump.as_mut() {
+                dump.write_lane(*id, &self.scratch);
+            }
             for (out, sample) in self.mixed.iter_mut().zip(self.scratch.iter()) {
                 *out += *sample;
             }
@@ -224,6 +243,12 @@ impl Mixer {
                 self.limiter_hits += 1;
             }
             *sample = limited;
+        }
+
+        if let Some(dump) = self.dump.as_mut() {
+            // 导出的是听众实际拿到的数据（限幅之后）。
+            dump.write_mixed(&self.mixed);
+            dump.tick(frames);
         }
 
         &self.mixed
