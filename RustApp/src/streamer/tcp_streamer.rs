@@ -51,6 +51,17 @@ const MIX_LEVEL_INTERVAL_MS: u64 = 100;
 const MIX_TICK_LATE_WARN_MS: u64 = 50;
 /// 单个事件的处理耗时超过它就记录，用来定位卡顿来源。
 const EVENT_SLOW_WARN_MS: u64 = 40;
+
+/// 只测量、不监听：`ANDROIDMIC_MUTE_MONITOR=1` 时混音结果只写入 dump，
+/// 送给输出流的是等长静音。避免长跑时把麦克风输入外放到扬声器。
+fn monitor_muted() -> bool {
+    static MUTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *MUTED.get_or_init(|| {
+        std::env::var("ANDROIDMIC_MUTE_MONITOR")
+            .map(|value| value != "0")
+            .unwrap_or(false)
+    })
+}
 /// How long the PC waits for a matching `CaptureHelloAck` before treating the
 /// peer as a legacy always-on phone.
 const ACK_TIMEOUT: Duration = Duration::from_millis(800);
@@ -1461,7 +1472,14 @@ impl TcpStreamer {
             .clamp(1, (sample_rate * 50 / 1000).max(1));
 
         let mixed = self.mixer.mix_frames(frames).to_vec();
-        let written = self.stream_config.write_mixed(&mixed);
+        // `ANDROIDMIC_MUTE_MONITOR=1` 时只把 dump 落盘，不把混音送到扬声器：
+        // 长跑测量不需要本地监听，静音可以避免外放噪声，也排除输出端点抖动。
+        let written = if monitor_muted() {
+            let silence = vec![0.0f32; mixed.len()];
+            self.stream_config.write_mixed(&silence)
+        } else {
+            self.stream_config.write_mixed(&mixed)
+        };
 
         // 每 30 秒（约 3000 个 tick）记录一次混音状态，便于现场诊断。
         static MIX_TICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
