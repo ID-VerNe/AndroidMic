@@ -29,7 +29,7 @@
   gh run list --repo ID-VerNe/AndroidMic --limit 4
   ```
   CI 跑 `just build-debug`（Linux/Windows/macOS）+ `./gradlew assembleDebug`，**不跑单元测试**；本地 `cargo check` 不可用（`aws-lc-sys` 的 `cl.exe` 卡死，缺 protoc / libclang / rnnoise 模型）。
-- 分支命名：`fix/…`、`feat/…`、`chore/…`。
+- 分支命名：新分支按 `<type>/<issue>-<slug>`（PIPE-WT-001）；2026-12-04 切点前的在途分支保留原名（`fix/…`、`feat/…`、`bump/…`、`test/…`），见 `.pipeline/manifest.yaml` 的 exemptions。
 - 探针与采样脚本放工作区 `probe/`，不进仓库。
 
 ## 仓库结构
@@ -38,3 +38,10 @@
 - `RustApp/src/on_demand/` — 按需采集：`endpoint.rs`（端点选择）、`source_windows.rs`（WASAPI 会话枚举）、`state.rs`（demand 状态机）、`watcher.rs`（100 ms 轮询）。
 - 配置：`%APPDATA%\teamclouday\AndroidMic\config\AndroidMic.toml`
 - 日志：`%LOCALAPPDATA%\teamclouday\AndroidMic\cache\AndroidMic.log`（1 MB × 2 轮转，默认只记 warn 以上；要 INFO 需带 `RUST_LOG=info` 启动）
+
+<!-- pipeline:begin -->
+规范等级: L1
+PIPELINE_HOME: C:\Users\VerNe\Downloads\Documents\编程推进管线
+检查命令: pwsh "$env:PIPELINE_HOME\scripts\pipeline-check.ps1" -Repo . -Level L1
+三条红线: 先开 issue 再动手（PIPE-ISSUE-001）；一个 PR 必须有一个不同会话的 Reviewer 书面 approve（PIPE-ROLE-003）；回签通过才能关单（PIPE-MERGE-005）。
+<!-- pipeline:end -->

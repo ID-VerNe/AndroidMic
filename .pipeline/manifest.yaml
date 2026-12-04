@@ -1,0 +1,10 @@
+spec_version: 1.1.3
+level: L1
+adopted_at: 2026-12-04
+adopted_commit: 1809b407de2666913d944a3efb86fc209d8c0010
+project_type: android+rust
+owner: VerNe
+exemptions:
+  - rule: PIPE-WT-001
+    reason: 切点前已在途的 8 个分支（fix/settings-column-scroll、bump/2.2.13、feat/auto-transport、feat/mix-dump、test/stream-lock-coverage、fix/connection-locks-hardening、fix/lock-release-retry、fix/on-demand-wake）保留原名不重命名；切点后新分支按 <type>/<issue>-<slug> 命名。
+    expires: 2026-06-30

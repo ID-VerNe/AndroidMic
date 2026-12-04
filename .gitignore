@@ -4,3 +4,5 @@ release/*
 .trae
 .DS_Store
 .env
+.worktrees/
+.pipeline/backup/
