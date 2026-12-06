@@ -49,6 +49,10 @@ const CAPABILITIES_TIMESTAMPED_AUDIO: u32 = 2;
 const MIX_LEVEL_INTERVAL_MS: u64 = 100;
 /// 混音 tick 迟到多久算异常：事件循环被阻塞才会出现，是长跑要抓的信号。
 const MIX_TICK_LATE_WARN_MS: u64 = 50;
+/// 一次循环里最多补几个到期的混音 tick；防止长时间停摆后集中补帧。
+const MAX_MIX_CATCHUP: usize = 5;
+/// 落后超过这个量就不逐 tick 追，直接重新对齐（刚启用混音、长时间停摆）。
+const MIX_TICK_RESYNC_MS: u64 = 200;
 /// 单个事件的处理耗时超过它就记录，用来定位卡顿来源。
 const EVENT_SLOW_WARN_MS: u64 = 40;
 
@@ -296,6 +300,9 @@ pub struct TcpStreamer {
     next_level_report: Instant,
     /// 上一次上报的电平，用于去重（尤其避免重复推送空列表）。
     last_levels: Vec<MixLevel>,
+    /// 独立线程驱动的混音节拍。`tokio::time` 的定时器在这个执行器里不会按期
+    /// 唤醒（实测 90 s 只到 8 次），混音不能依赖它。
+    mix_tick_rx: tokio::sync::mpsc::Receiver<()>,
 }
 
 /// 一次后台 CHECK 握手的结果。`stream` 为 `None` 表示握手失败/超时。
@@ -403,6 +410,34 @@ pub async fn new(
         }
     }
 
+    // 混音节拍放在独立 OS 线程里：不管事件循环在执行什么、`tokio::time`
+    // 有没有被驱动，10 ms 一拍都按时送到。接收端随 streamer 一起销毁后，
+    // 发送失败会让线程自行退出。
+    let (mix_tick_tx, mix_tick_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let _ = std::thread::Builder::new()
+        .name("mix-tick".into())
+        .spawn(move || {
+            let period = Duration::from_millis(MIX_TICK_MS);
+            let mut next = Instant::now() + period;
+            loop {
+                let now = Instant::now();
+                if next > now {
+                    std::thread::sleep(next - now);
+                }
+                match mix_tick_tx.try_send(()) {
+                    Ok(()) => {}
+                    // 上一拍还没被取走：这一拍丢掉即可，节拍本身不会累积。
+                    Err(tokio::sync::mpsc::error::TrySendError::Full(())) => {}
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => break,
+                }
+                next += period;
+                let now = Instant::now();
+                if now.saturating_duration_since(next) > Duration::from_millis(MIX_TICK_RESYNC_MS) {
+                    next = now + period;
+                }
+            }
+        });
+
     Ok(TcpStreamer {
         ip,
         port: base,
@@ -433,6 +468,7 @@ pub async fn new(
         last_mix_devices: None,
         next_level_report: Instant::now(),
         last_levels: Vec::new(),
+        mix_tick_rx,
     })
 }
 
@@ -979,10 +1015,11 @@ impl TcpStreamer {
                 Event::Deadline
             }));
         }
-        if self.mix_mode && !self.mixer.is_empty() {
-            let at = tokio::time::Instant::from_std(self.next_mix);
+        if self.mix_mode && !self.mixer.is_empty() && !self.mix_tick_rx.is_closed() {
+            // 由独立线程送来的 10 ms 节拍；关闭后不再挂这条 future，避免忙转。
+            let rx = &mut self.mix_tick_rx;
             events.push(Box::pin(async move {
-                tokio::time::sleep_until(at).await;
+                let _ = rx.recv().await;
                 Event::MixTick
             }));
         }
@@ -1013,7 +1050,9 @@ impl TcpStreamer {
                     self.close_session(id);
                 }
             },
-            Event::MixTick => self.advance_mix(),
+            // 节拍信号可能比排期早到一轮（等待建立时记的还是旧时刻），
+            // 统一走 pump，未到期就不推进。
+            Event::MixTick => self.pump_mix_ticks(),
             // tick() 会重新检查所有 deadline。
             Event::Deadline => {}
         }
@@ -1435,6 +1474,22 @@ impl TcpStreamer {
         }
     }
 
+    /// 补上已经到期的混音 tick。
+    ///
+    /// `wait_event` 每轮只返回一个就绪事件，而帧事件可能持续就绪：按「谁先
+    /// 就绪」排队时 `MixTick` 会被一直押后。事件循环每次迭代都先做这一步，
+    /// tick 就不再依赖运气。
+    fn pump_mix_ticks(&mut self) {
+        if !self.mix_mode || self.mixer.is_empty() {
+            return;
+        }
+        let mut ticks = 0;
+        while Instant::now() >= self.next_mix && ticks < MAX_MIX_CATCHUP {
+            self.advance_mix();
+            ticks += 1;
+        }
+    }
+
     /// 推进一个混音 tick：混合各路、写主输出缓冲并上报波形。
     fn advance_mix(&mut self) {
         let now = Instant::now();
@@ -1453,7 +1508,19 @@ impl TcpStreamer {
             );
         }
         self.last_mix = now;
-        self.next_mix = now + Duration::from_millis(MIX_TICK_MS);
+        // 固定节拍：按原定时刻推进。若沿用「现在 + 10 ms」，每一次迟到都会把
+        // 后续节拍整体后移，事件循环稍有抖动就稳定成 60–80 ms 一拍（#82）。
+        self.next_mix += Duration::from_millis(MIX_TICK_MS);
+        let elapsed = if now.saturating_duration_since(self.next_mix)
+            > Duration::from_millis(MIX_TICK_RESYNC_MS)
+        {
+            // 落后太多（刚启用混音、或长时间停摆）：重新对齐，不要一次补一大段，
+            // 否则会把刚攒起来的 lane 缓冲一把抽干。
+            self.next_mix = now + Duration::from_millis(MIX_TICK_MS);
+            Duration::ZERO
+        } else {
+            elapsed
+        };
 
         if self.mixer.is_empty() {
             return;
@@ -1836,6 +1903,10 @@ impl StreamerTrait for TcpStreamer {
 
     async fn next(&mut self) -> Result<Option<StreamerMsg>, ConnectError> {
         loop {
+            // 先补到期的混音 tick，再去取消息或等事件：无论帧事件多密集，
+            // 混音节拍都不会被事件循环饿住。
+            self.pump_mix_ticks();
+
             if let Some(msg) = self.pending.pop_front() {
                 return Ok(Some(msg));
             }
