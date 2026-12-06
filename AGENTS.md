@@ -32,6 +32,17 @@
 - 分支命名：新分支按 `<type>/<issue>-<slug>`（PIPE-WT-001）；2026-12-04 切点前的在途分支保留原名（`fix/…`、`feat/…`、`bump/…`、`test/…`），见 `.pipeline/manifest.yaml` 的 exemptions。
 - 探针与采样脚本放工作区 `probe/`，不进仓库。
 
+## 手机实测收尾（硬性）
+
+- **每次用完手机都要收尾**，无论跑成功还是跑失败，结束前对每台参与的手机执行：
+  ```bash
+  adb -s <serial> shell svc power stayon false
+  adb -s <serial> shell input keyevent 223   # KEYCODE_SLEEP
+  ```
+  并以 `dumpsys power` 的 `mWakefulness=Dozing`、`settings get global stay_on_while_plugged_in` 为 0 作为收尾完成的判据。不许把亮屏、常亮的手机留在桌上。
+- 常亮只在长跑/长时间录制的窗口内允许（`svc power stayon true`），窗口一到或任务结束立刻改回 `false`，不跨任务保留。
+- 收尾顺手停掉本地宿主（`Stop-Process -Name android-mic`），别让它继续占着手机端口和 `adb reverse`。
+
 ## 仓库结构
 
 - `RustApp/` — PC 端（Rust，cosmic/iced UI）；`Android/` — 手机端（Kotlin/Compose）。
