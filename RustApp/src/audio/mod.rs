@@ -12,6 +12,7 @@ use crate::{
 pub mod asrc;
 mod chunked_ring_buffer;
 pub mod denoise_rnnoise;
+pub mod dump;
 pub mod mixer;
 pub mod player;
 pub mod playout;
