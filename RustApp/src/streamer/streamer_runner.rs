@@ -1,6 +1,5 @@
-use cosmic::iced::futures::SinkExt;
-use cosmic::iced::stream;
 use either::Either;
+use futures::channel::mpsc::UnboundedSender;
 use futures::Stream;
 use futures::{
     future::{self},
@@ -250,18 +249,41 @@ impl StreamerMsg {
     }
 }
 
-async fn send(sender: &mut futures::channel::mpsc::Sender<StreamerMsg>, msg: StreamerMsg) {
-    // never wait on the UI for audio wave updates, it would hold back the network reads
-    if matches!(msg, StreamerMsg::UpdateAudioWave { .. }) {
-        let _ = sender.try_send(msg);
-        return;
-    }
-    sender.send(msg).await.unwrap();
+/// 把消息交给 UI。通道是无界的：UI 渲染再慢也不能反压音频循环，
+/// 否则混音节拍会跟着界面帧率走（#82）。
+async fn send(sender: &mut UnboundedSender<StreamerMsg>, msg: StreamerMsg) {
+    let _ = sender.unbounded_send(msg);
 }
 
+/// 音频/网络事件循环跑在自己的线程和 runtime 上，不依附 iced 的订阅 executor。
+///
+/// 在 UI 线程里这条循环的轮询频率只有约 20 Hz（界面一帧的渲染时间就足以把
+/// 混音 tick 拖过 50 ms），是 #82 里 60–80 ms 一拍的直接来源。
 pub fn sub() -> impl Stream<Item = StreamerMsg> {
-    stream::channel(5, |mut sender| async move {
-        let (command_sender, mut command_receiver) = mpsc::channel(100);
+    let (msg_tx, msg_rx) = futures::channel::mpsc::unbounded::<StreamerMsg>();
+    let spawn = std::thread::Builder::new()
+        .name("streamer-loop".into())
+        .spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(e) => {
+                    error!("cannot start the streamer runtime: {e}");
+                    return;
+                }
+            };
+            runtime.block_on(run_streamer(msg_tx));
+        });
+    if let Err(e) = spawn {
+        error!("cannot start the streamer thread: {e}");
+    }
+    msg_rx
+}
+
+async fn run_streamer(mut sender: UnboundedSender<StreamerMsg>) {
+    let (command_sender, mut command_receiver) = mpsc::channel(100);
 
         let mut streamer: Streamer = DummyStreamer::new();
         // Latest on-demand state, retained across streamer swaps and reconnects.
@@ -270,6 +292,10 @@ pub fn sub() -> impl Stream<Item = StreamerMsg> {
         send(&mut sender, StreamerMsg::Ready(command_sender)).await;
 
         loop {
+            // UI 侧订阅被重建/销毁时关掉通道，这个线程和 runtime 跟着退出。
+            if sender.is_closed() {
+                break;
+            }
             let either = {
                 let recv_future = command_receiver.recv();
                 let process_future = streamer.next();
@@ -286,7 +312,11 @@ pub fn sub() -> impl Stream<Item = StreamerMsg> {
 
             match either {
                 Either::Left(command) => {
-                    if let Some(command) = command {
+                    let Some(command) = command else {
+                        // UI 已经丢掉命令通道：没有必要继续跑音频循环。
+                        break;
+                    };
+                    {
                         info!("received command {command:?}");
                         match command {
                             StreamerCommand::Connect {
@@ -437,7 +467,6 @@ pub fn sub() -> impl Stream<Item = StreamerMsg> {
                 },
             }
         }
-    })
 }
 
 #[cfg(test)]
